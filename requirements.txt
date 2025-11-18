@@ -1,0 +1,4 @@
+pandas>=2.0.0
+numpy>=1.24.0
+pyarrow>=14.0.1
+fastparquet>=2023.10.1
