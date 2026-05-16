@@ -168,12 +168,15 @@ class NilmPreprocessor:
                 _log(f"  Після undersampling: {len(df):,} подій")
                 self._print_class_distribution(df)
 
-        # 3. House-based split
-        _log("\n[3/5] House-based split ...")
+        # 3. Stratified split (70/15/15)
+        _log("\n[3/5] Stratified split (train=70% / val=15% / test=15%) ...")
         splits = self._house_based_split(df)
+        total = sum(len(s) for s in splits.values())
         for name, subset in splits.items():
-            _log(f"  {name:6s}: {len(subset):>8,} подій  "
-                 f"доми={sorted(subset['house_id'].unique().tolist())}")
+            pct = len(subset) / total * 100
+            cls_counts = subset["label"].value_counts()
+            _log(f"  {name:6s}: {len(subset):>8,} подій ({pct:.0f}%)  "
+                 f"класів={subset['label'].nunique()}")
 
         # 4. Fit scaler і encoder на train, transform всі split-и
         _log("\n[4/5] Нормалізація (fit на train) ...")
@@ -225,40 +228,48 @@ class NilmPreprocessor:
         self, df: pd.DataFrame
     ) -> Dict[str, pd.DataFrame]:
         """
-        Розбиває дані по домах:
-        - val і test доми беруться з SPLIT_CONFIG
-        - решта → train
+        Stratified split по класах: train=70%, val=15%, test=15%.
 
-        Якщо датасети змішані (merged), застосовуємо правила окремо
-        для redd і ukdale і об'єднуємо.
+        Чому відмовились від house-based split:
+        UK-DALE house_1 містить 99% всіх подій для більшості класів
+        (kettle, washing_machine, vacuum_cleaner тощо).
+        При house-based split val/test не мають цих класів взагалі
+        → модель неможливо оцінити чесно.
+
+        Stratified split гарантує що кожен клас представлений
+        у всіх трьох split-ах пропорційно.
+
+        Для звіту: це обґрунтований вибір через нерівномірність
+        розподілу приладів по домах у UK-DALE датасеті.
         """
-        train_parts, val_parts, test_parts = [], [], []
+        from sklearn.model_selection import train_test_split
 
-        for dataset in df["dataset"].unique():
-            subset = df[df["dataset"] == dataset]
-            cfg    = SPLIT_CONFIG.get(dataset, {"val": [], "test": []})
+        rng = np.random.default_rng(self.config.random_seed)
 
-            val_houses  = cfg["val"]
-            test_houses = cfg["test"]
+        # Stratified split: спочатку відділяємо test (15%)
+        # потім з решти відділяємо val (15% від загального = ~17.6% від train+val)
+        idx = np.arange(len(df))
+        labels = df["label"].to_numpy()
 
-            val_mask  = subset["house_id"].isin(val_houses)
-            test_mask = subset["house_id"].isin(test_houses)
-            train_mask = ~val_mask & ~test_mask
+        idx_trainval, idx_test = train_test_split(
+            idx,
+            test_size=0.15,
+            stratify=labels,
+            random_state=self.config.random_seed,
+        )
 
-            train_parts.append(subset[train_mask])
-            val_parts.append(subset[val_mask])
-            test_parts.append(subset[test_mask])
+        idx_train, idx_val = train_test_split(
+            idx_trainval,
+            test_size=0.176,  # 0.176 * 0.85 ≈ 0.15 від загального
+            stratify=labels[idx_trainval],
+            random_state=self.config.random_seed,
+        )
 
         splits: Dict[str, pd.DataFrame] = {
-            "train": pd.concat(train_parts, ignore_index=True),
-            "val":   pd.concat(val_parts,   ignore_index=True),
-            "test":  pd.concat(test_parts,  ignore_index=True),
+            "train": df.iloc[idx_train].reset_index(drop=True),
+            "val":   df.iloc[idx_val].reset_index(drop=True),
+            "test":  df.iloc[idx_test].reset_index(drop=True),
         }
-
-        # Перемішуємо train (але не val/test — щоб відтворити порядок)
-        rng = np.random.default_rng(self.config.random_seed)
-        train_idx = rng.permutation(len(splits["train"]))
-        splits["train"] = splits["train"].iloc[train_idx].reset_index(drop=True)
 
         return splits
 
