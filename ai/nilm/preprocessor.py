@@ -55,6 +55,7 @@ def _log(msg: str) -> None:
 # ---------------------------------------------------------------------------
 
 FEATURE_COLS = [
+    # Базові фічі (13)
     "delta_power",
     "abs_delta_power",
     "mean_power_before",
@@ -68,6 +69,11 @@ FEATURE_COLS = [
     "time_of_day_h",
     "day_of_week",
     "is_weekend",
+    # Нові фічі форми сигналу (4)
+    "power_range_after",
+    "std_ratio",
+    "rise_time",
+    "power_slope_after",
 ]
 
 # House-based split: які доми йдуть у val і test
@@ -212,15 +218,29 @@ class NilmPreprocessor:
     def _filter_rare_classes(self, df: pd.DataFrame) -> pd.DataFrame:
         """
         Класи з < min_sessions подій → 'other'.
-        Це стосується і rising і falling edges разом.
+        Також обмежуємо washing_machine щоб не домінував у train.
         """
         counts = df["label"].value_counts()
         rare   = counts[counts < self.config.min_sessions].index.tolist()
 
+        df = df.copy()
         if rare:
             _log(f"  → 'other': {rare}")
-            df = df.copy()
             df.loc[df["label"].isin(rare), "label"] = "other"
+
+        # Обмежуємо washing_machine: 244k → 50k
+        # Проблема: 27.5% train = washing_machine → модель "притягує"
+        # схожі прилади (vacuum_cleaner, hair_dryer) до цього класу
+        wm_max = 50_000
+        wm_mask = df["label"] == "washing_machine"
+        wm_count = wm_mask.sum()
+        if wm_count > wm_max:
+            wm_idx = df[wm_mask].sample(
+                n=wm_max, random_state=42
+            ).index
+            drop_idx = df[wm_mask].index.difference(wm_idx)
+            df = df.drop(index=drop_idx).reset_index(drop=True)
+            _log(f"  washing_machine: {wm_count:,} → {wm_max:,} (обмеження домінування)")
 
         return df
 

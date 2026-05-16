@@ -379,6 +379,39 @@ class NilmFeatureExtractor:
         mean_global = np.concatenate([before_mat, after_mat], axis=1).mean(axis=1)
         edge_type   = np.where(delta > 0, np.int8(1), np.int8(-1))
 
+        # -- Нові фічі для розрізнення схожих приладів --
+
+        # 1. power_range_after: max-min у вікні після edge
+        # Чайник: рівний сигнал (малий range), пральна машина: коливання (великий range)
+        power_range_after = (after_mat.max(axis=1) - after_mat.min(axis=1)).astype(np.float32)
+
+        # 2. std_ratio: std_after / std_before
+        # Стабільний прилад (чайник): std_after ≈ std_before → ratio ≈ 1
+        # Нестабільний (пральна): std_after >> std_before → ratio >> 1
+        std_ratio = (after_mat.std(axis=1) + 1e-6) / (before_mat.std(axis=1) + 1e-6)
+        std_ratio = std_ratio.astype(np.float32)
+
+        # 3. rise_time: скільки секунд від edge до піку потужності
+        # Чайник, тостер: різкий стрибок → rise_time малий (1-3с)
+        # Пральна машина: плавний набір → rise_time більший (5-15с)
+        loc20 = min(20, post)
+        after_20s = after_mat[:, :loc20]  # перші 20с після edge
+        peak_idx  = after_20s.argmax(axis=1).astype(np.float32)  # індекс піку
+        rise_time = peak_idx.astype(np.float32)
+
+        # 4. power_slope_after: нахил потужності після edge (лінійна регресія)
+        # Від'ємний slope: прилад вимикається після пуску (мікрохвильовка)
+        # Позитивний slope: прилад розганяється (холодильник після компресора)
+        # Нульовий slope: стабільна робота (чайник кипить рівно)
+        t_axis = np.arange(post, dtype=np.float32)
+        # Векторизована лінійна регресія для всіх edges одночасно
+        t_mean = t_axis.mean()
+        t_var  = ((t_axis - t_mean) ** 2).sum()
+        after_centered = after_mat - after_mat.mean(axis=1, keepdims=True)
+        t_centered = t_axis - t_mean
+        slope = (after_centered * t_centered).sum(axis=1) / (t_var + 1e-6)
+        power_slope_after = slope.astype(np.float32)
+
         # -- Часові фічі (векторно) --
         ts_arr = pd.to_datetime(df["timestamp"].iloc[edge_idxs].values)
         hours  = ts_arr.hour.astype(np.int8)
@@ -394,22 +427,29 @@ class NilmFeatureExtractor:
 
         E2 = len(edge_idxs)
         result = pd.DataFrame({
-            "delta_power":       delta.astype(np.float32),
-            "abs_delta_power":   abs_delta.astype(np.float32),
-            "mean_power_before": mean_before.astype(np.float32),
-            "std_power_before":  std_before.astype(np.float32),
-            "mean_power_after":  mean_after.astype(np.float32),
-            "std_power_after":   std_after.astype(np.float32),
-            "mean_power_global": mean_global.astype(np.float32),
-            "power_before_5s":   power_before_5s.astype(np.float32),
-            "power_after_5s":    power_after_5s.astype(np.float32),
-            "edge_type":         edge_type,
-            "time_of_day_h":     hours,
-            "day_of_week":       dows,
-            "is_weekend":        is_wknd,
-            "house_id":          house_ids,
-            "dataset":           [dataset_name] * E2,
-            "label":             labels,
+            # Базові фічі
+            "delta_power":        delta.astype(np.float32),
+            "abs_delta_power":    abs_delta.astype(np.float32),
+            "mean_power_before":  mean_before.astype(np.float32),
+            "std_power_before":   std_before.astype(np.float32),
+            "mean_power_after":   mean_after.astype(np.float32),
+            "std_power_after":    std_after.astype(np.float32),
+            "mean_power_global":  mean_global.astype(np.float32),
+            "power_before_5s":    power_before_5s.astype(np.float32),
+            "power_after_5s":     power_after_5s.astype(np.float32),
+            "edge_type":          edge_type,
+            "time_of_day_h":      hours,
+            "day_of_week":        dows,
+            "is_weekend":         is_wknd,
+            # Нові фічі форми сигналу
+            "power_range_after":  power_range_after,
+            "std_ratio":          std_ratio,
+            "rise_time":          rise_time,
+            "power_slope_after":  power_slope_after,
+            # Метадані
+            "house_id":           house_ids,
+            "dataset":            [dataset_name] * E2,
+            "label":              labels,
         })
         return result
 

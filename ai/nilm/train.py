@@ -34,6 +34,7 @@ from sklearn.metrics import (
     f1_score,
     confusion_matrix,
 )
+import xgboost as xgb
 
 
 # ---------------------------------------------------------------------------
@@ -59,39 +60,42 @@ def _log(msg: str) -> None:
 # Конфіг моделі
 # ---------------------------------------------------------------------------
 
+# XGBoost параметри
+# Переваги над RF для NILM:
+# - Краще справляється з нерівномірними класами
+# - Менший розмір моделі при кращій якості
+# - Підтримує sample_weight для балансування
+XGB_PARAMS = {
+    "n_estimators":      300,
+    "max_depth":         6,       # XGB глибина 6 ≈ RF глибина 15
+    "learning_rate":     0.1,
+    "subsample":         0.8,     # випадкова підвибірка рядків
+    "colsample_bytree":  0.8,     # випадкова підвибірка фічей
+    "min_child_weight":  10,      # регуляризація (аналог min_samples_leaf)
+    "gamma":             0.1,     # мінімальне зниження loss для розбиття
+    "reg_alpha":         0.1,     # L1 регуляризація
+    "reg_lambda":        1.0,     # L2 регуляризація
+    "n_jobs":           -1,
+    "random_state":      42,
+    "verbosity":         1,
+    "eval_metric":       "mlogloss",
+}
+
+# RF залишаємо як fallback і для порівняння у звіті
 RF_PARAMS = {
-    # Кількість дерев — 100 достатньо для наших даних
-    # 200 дало модель 2.3 ГБ — занадто велика для практичного використання
-    "n_estimators": 100,
-
-    # Максимальна глибина — зменшили з 30 до 15
-    # depth=30 → overfitting + модель 2.3 ГБ
-    # depth=15 → регуляризація + модель ~200-400 МБ
-    "max_depth": 15,
-
-    # Мінімум зразків для розбиття — регуляризація
+    "n_estimators":    100,
+    "max_depth":        15,
     "min_samples_split": 20,
-
-    # Мінімум зразків в листку — регуляризація
-    "min_samples_leaf": 10,
-
-    # Балансування класів обернено пропорційно їх частоті
-    "class_weight": "balanced",
-
-    # sqrt(13) ≈ 3-4 фічі при кожному розбитті — стандарт для RF
-    "max_features": "sqrt",
-
-    # Всі ядра CPU
-    "n_jobs": -1,
-
-    # Відтворюваність
-    "random_state": 42,
-
-    # Прогрес навчання
-    "verbose": 1,
+    "min_samples_leaf":  10,
+    "class_weight":   "balanced",
+    "max_features":   "sqrt",
+    "n_jobs":           -1,
+    "random_state":     42,
+    "verbose":           1,
 }
 
 FEATURE_COLS = [
+    # Базові фічі (13)
     "delta_power",
     "abs_delta_power",
     "mean_power_before",
@@ -105,6 +109,11 @@ FEATURE_COLS = [
     "time_of_day_h",
     "day_of_week",
     "is_weekend",
+    # Нові фічі форми сигналу (4)
+    "power_range_after",   # max-min після edge: чайник=рівний, пральна=коливання
+    "std_ratio",           # std_after/std_before: стабільність сигналу
+    "rise_time",           # секунд до піку: чайник=1-3с, пральна=5-15с
+    "power_slope_after",   # нахил після edge: мікрохвильовка↓, холодильник↑
 ]
 
 
@@ -217,7 +226,7 @@ def evaluate(
 
 
 def print_feature_importance(
-    model: RandomForestClassifier,
+    model,
     feature_cols: List[str],
 ) -> None:
     """Виводить важливість фічей — корисно для аналізу в БКР."""
@@ -251,8 +260,8 @@ def train(
     _log("[START] NILM Model Training")
     _log(f"  Features dir : {feat_path}")
     _log(f"  Models dir   : {model_path}")
-    _log(f"  RF params    : n_estimators={RF_PARAMS['n_estimators']}  "
-         f"max_depth={RF_PARAMS['max_depth']}")
+    _log(f"  XGB params   : n_estimators={XGB_PARAMS['n_estimators']}  "
+         f"max_depth={XGB_PARAMS['max_depth']}  lr={XGB_PARAMS['learning_rate']}")
     _log("=" * 60)
 
     # 1. Завантаження
@@ -261,14 +270,26 @@ def train(
 
     # 2. Навчання
     _log(f"\n[2/4] Навчаємо Random Forest ...")
-    _log(f"  {RF_PARAMS['n_estimators']} дерев × {X_train.shape[1]} фічей × "
+    _log(f"  {XGB_PARAMS['n_estimators']} дерев × {X_train.shape[1]} фічей × "
          f"{X_train.shape[0]:,} прикладів")
-    _log(f"  class_weight='balanced' → компенсуємо дисбаланс класів")
+    _log(f"  sample_weight='balanced' → компенсуємо дисбаланс класів")
     _log(f"  n_jobs=-1 → використовуємо всі ядра CPU")
+    _log(f"  eval_set=val → early stopping якщо доступно")
 
-    model = RandomForestClassifier(**RF_PARAMS)
+    # Обчислюємо sample_weight для балансування класів
+    # XGBoost не має вбудованого class_weight='balanced' як RF
+    # Тому вручну рахуємо вагу кожного прикладу
+    from sklearn.utils.class_weight import compute_sample_weight
+    sample_weights = compute_sample_weight("balanced", y_train)
+
+    model = xgb.XGBClassifier(**XGB_PARAMS)
     t0 = time.time()
-    model.fit(X_train, y_train)
+    model.fit(
+        X_train, y_train,
+        sample_weight=sample_weights,
+        eval_set=[(X_val, y_val)],
+        verbose=50,  # прогрес кожні 50 дерев
+    )
     train_time = time.time() - t0
     _log(f"  Навчання завершено за {_fmt_sec(train_time)}")
 
@@ -296,7 +317,7 @@ def train(
 
     # Метрики для звіту
     metrics["train_time_sec"] = round(train_time, 1)
-    metrics["model_params"]   = {k: v for k, v in RF_PARAMS.items() if k != "verbose"}
+    metrics["model_params"]   = {k: v for k, v in XGB_PARAMS.items() if k != "verbosity"}
     metrics["n_train"]        = int(X_train.shape[0])
     metrics["n_val"]          = int(X_val.shape[0])
     metrics["n_test"]         = int(X_test.shape[0])
