@@ -1,0 +1,392 @@
+"""
+preprocessor.py
+===============
+Підготовка фічей для навчання ML моделі NILM.
+
+Pipeline:
+1. Читає features_merged.parquet батчами (не в RAM повністю)
+2. Фільтрує класи з < min_sessions подій → 'other'
+3. Нормалізує числові фічі (StandardScaler)
+4. House-based train/val/test split:
+   - Різні доми = різні люди = чесна оцінка генералізації
+   - Train: більшість домів, Val: 1 дім, Test: 1 дім
+5. Зберігає готові .npz файли для train.py
+
+House-based split логіка:
+    REDD:   houses [1,2,3,4] → train,  house [5] → val,  house [6] → test
+    UKDALE: houses [1,2,3]   → train,  house [4] → val,  house [5] → test
+    Merged: комбінація вище
+"""
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+import pyarrow.parquet as pq
+from sklearn.preprocessing import LabelEncoder, StandardScaler
+
+
+# ---------------------------------------------------------------------------
+# Утиліти
+# ---------------------------------------------------------------------------
+
+def _fmt_sec(seconds: float) -> str:
+    s = int(seconds)
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    if h:
+        return f"{h}h {m}m {sec}s"
+    if m:
+        return f"{m}m {sec}s"
+    return f"{sec}s"
+
+
+def _log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+# ---------------------------------------------------------------------------
+# Числові фічі (порядок важливий — зберігається в metadata)
+# ---------------------------------------------------------------------------
+
+FEATURE_COLS = [
+    "delta_power",
+    "abs_delta_power",
+    "mean_power_before",
+    "std_power_before",
+    "mean_power_after",
+    "std_power_after",
+    "mean_power_global",
+    "power_before_5s",
+    "power_after_5s",
+    "edge_type",
+    "time_of_day_h",
+    "day_of_week",
+    "is_weekend",
+]
+
+# House-based split: які доми йдуть у val і test
+# Решта → train
+SPLIT_CONFIG = {
+    "redd":   {"val": [5],  "test": [6]},
+    "ukdale": {"val": [4],  "test": [5]},
+}
+
+
+# ---------------------------------------------------------------------------
+# Конфіг
+# ---------------------------------------------------------------------------
+
+@dataclass
+class PreprocessorConfig:
+    # Мінімум подій для окремого класу (інакше → other)
+    min_sessions: int = 30
+
+    # Розмір батчу при читанні parquet
+    batch_size: int = 200_000
+
+    # Куди зберігати результат
+    output_dir: str = "data/features"
+
+    # Seed для відтворюваності
+    random_seed: int = 42
+
+    # Undersampling класу 'other' у train split
+    # 93% other → дисбаланс класів → модель відповідає "other" на все
+    # Рішення: обмежуємо кількість other прикладів у train
+    # None = не робити undersampling
+    other_max_samples: int = 500_000
+
+
+# ---------------------------------------------------------------------------
+# Головний клас
+# ---------------------------------------------------------------------------
+
+class NilmPreprocessor:
+    """
+    Підготовка даних для NILM ML моделі.
+
+    Використовує house-based split замість random split:
+    - Random split: модель може запам'ятати патерн конкретного дому → overfit
+    - House-based: val/test містять доми яких модель не бачила → чесна оцінка
+    """
+
+    def __init__(self, config: Optional[PreprocessorConfig] = None) -> None:
+        self.config = config or PreprocessorConfig()
+        self.out_dir = Path(self.config.output_dir)
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+
+        self.scaler  = StandardScaler()
+        self.encoder = LabelEncoder()
+
+    # ------------------------------------------------------------------ #
+    #  ПУБЛІЧНИЙ ІНТЕРФЕЙС                                                 #
+    # ------------------------------------------------------------------ #
+
+    def run(self, features_path: str) -> Dict[str, Path]:
+        """
+        Повний pipeline підготовки даних.
+        Повертає шляхи до збережених .npz файлів.
+        """
+        total_start = time.time()
+        src = Path(features_path)
+
+        _log("=" * 60)
+        _log("[START] NILM Preprocessor")
+        _log(f"  Source  : {src}")
+        _log(f"  Output  : {self.out_dir}")
+        _log(f"  Min sessions: {self.config.min_sessions}")
+        _log("=" * 60)
+
+        # 1. Читаємо всі дані (features невеликі — вміщуються в RAM)
+        _log("\n[1/5] Читаємо features ...")
+        df = self._read_features(src)
+        _log(f"  Прочитано: {len(df):,} подій, {df['label'].nunique()} класів")
+
+        # 2. Фільтруємо рідкісні класи → other
+        _log("\n[2/5] Фільтруємо рідкісні класи ...")
+        df = self._filter_rare_classes(df)
+        _log(f"  Після фільтрації: {df['label'].nunique()} класів")
+        self._print_class_distribution(df)
+
+        # 2.5 Undersampling 'other' — комбінований підхід до дисбалансу класів
+        # Проблема: 93.9% подій = 'other' → модель досягає 93% accuracy
+        #           просто відповідаючи "other" на все (без реального навчання)
+        # Рішення: undersampling other до other_max_samples +
+        #          class_weight='balanced' при навчанні моделі
+        if self.config.other_max_samples is not None:
+            other_count = (df["label"] == "other").sum()
+            if other_count > self.config.other_max_samples:
+                _log(f"\n[UNDERSAMPLE] 'other': {other_count:,} → "
+                     f"{self.config.other_max_samples:,}")
+                df = self._undersample_other(df)
+                _log(f"  Після undersampling: {len(df):,} подій")
+                self._print_class_distribution(df)
+
+        # 3. House-based split
+        _log("\n[3/5] House-based split ...")
+        splits = self._house_based_split(df)
+        for name, subset in splits.items():
+            _log(f"  {name:6s}: {len(subset):>8,} подій  "
+                 f"доми={sorted(subset['house_id'].unique().tolist())}")
+
+        # 4. Fit scaler і encoder на train, transform всі split-и
+        _log("\n[4/5] Нормалізація (fit на train) ...")
+        X_splits, y_splits = self._normalize_and_encode(splits)
+
+        # 5. Зберігаємо
+        _log("\n[5/5] Зберігаємо ...")
+        paths = self._save(X_splits, y_splits)
+
+        _log(f"\n[DONE] {_fmt_sec(time.time() - total_start)}")
+        _log("=" * 60)
+        return paths
+
+    # ------------------------------------------------------------------ #
+    #  КРОКИ PIPELINE                                                      #
+    # ------------------------------------------------------------------ #
+
+    def _read_features(self, src: Path) -> pd.DataFrame:
+        """Читає features parquet батчами і збирає в один DataFrame."""
+        pf = pq.ParquetFile(src)
+        chunks = []
+        for batch in pf.iter_batches(batch_size=self.config.batch_size):
+            chunks.append(batch.to_pandas())
+        df = pd.concat(chunks, ignore_index=True)
+
+        # Перевіряємо що всі потрібні колонки є
+        missing = [c for c in FEATURE_COLS if c not in df.columns]
+        if missing:
+            raise ValueError(f"Відсутні колонки: {missing}")
+
+        return df
+
+    def _filter_rare_classes(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Класи з < min_sessions подій → 'other'.
+        Це стосується і rising і falling edges разом.
+        """
+        counts = df["label"].value_counts()
+        rare   = counts[counts < self.config.min_sessions].index.tolist()
+
+        if rare:
+            _log(f"  → 'other': {rare}")
+            df = df.copy()
+            df.loc[df["label"].isin(rare), "label"] = "other"
+
+        return df
+
+    def _house_based_split(
+        self, df: pd.DataFrame
+    ) -> Dict[str, pd.DataFrame]:
+        """
+        Розбиває дані по домах:
+        - val і test доми беруться з SPLIT_CONFIG
+        - решта → train
+
+        Якщо датасети змішані (merged), застосовуємо правила окремо
+        для redd і ukdale і об'єднуємо.
+        """
+        train_parts, val_parts, test_parts = [], [], []
+
+        for dataset in df["dataset"].unique():
+            subset = df[df["dataset"] == dataset]
+            cfg    = SPLIT_CONFIG.get(dataset, {"val": [], "test": []})
+
+            val_houses  = cfg["val"]
+            test_houses = cfg["test"]
+
+            val_mask  = subset["house_id"].isin(val_houses)
+            test_mask = subset["house_id"].isin(test_houses)
+            train_mask = ~val_mask & ~test_mask
+
+            train_parts.append(subset[train_mask])
+            val_parts.append(subset[val_mask])
+            test_parts.append(subset[test_mask])
+
+        splits: Dict[str, pd.DataFrame] = {
+            "train": pd.concat(train_parts, ignore_index=True),
+            "val":   pd.concat(val_parts,   ignore_index=True),
+            "test":  pd.concat(test_parts,  ignore_index=True),
+        }
+
+        # Перемішуємо train (але не val/test — щоб відтворити порядок)
+        rng = np.random.default_rng(self.config.random_seed)
+        train_idx = rng.permutation(len(splits["train"]))
+        splits["train"] = splits["train"].iloc[train_idx].reset_index(drop=True)
+
+        return splits
+
+    def _undersample_other(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Undersampling класу 'other' до other_max_samples.
+
+        Важливо: робимо це до house-based split щоб зберегти
+        пропорційний розподіл other по домах.
+        Стратифікований undersample: беремо рівну кількість other
+        з кожного дому щоб не знищити представленість окремих домів.
+        """
+        rng = np.random.default_rng(self.config.random_seed)
+
+        other_mask = df["label"] == "other"
+        other_df   = df[other_mask]
+        rest_df    = df[~other_mask]
+
+        target = self.config.other_max_samples
+
+        if len(other_df) <= target:
+            return df
+
+        # Стратифікований sample по house_id + dataset
+        # щоб зберегти розподіл домів у 'other'
+        other_sampled = (
+            other_df
+            .groupby(["dataset", "house_id"], group_keys=False)
+            .apply(
+                lambda g: g.sample(
+                    n=max(1, int(target * len(g) / len(other_df))),
+                    random_state=self.config.random_seed,
+                )
+            )
+        )
+
+        # Якщо через округлення вийшло більше target — обрізаємо
+        if len(other_sampled) > target:
+            idx = rng.choice(len(other_sampled), target, replace=False)
+            other_sampled = other_sampled.iloc[idx]
+
+        result = pd.concat([rest_df, other_sampled], ignore_index=True)
+        # Перемішуємо щоб other і не-other не йшли блоками
+        result = result.sample(frac=1, random_state=self.config.random_seed).reset_index(drop=True)
+        return result
+
+    def _normalize_and_encode(
+        self,
+        splits: Dict[str, pd.DataFrame],
+    ) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
+        """
+        Fit StandardScaler і LabelEncoder на train.
+        Transform всі split-и.
+        Зберігає scaler параметри для інференсу на ESP32/Python.
+        """
+        X_train_raw = splits["train"][FEATURE_COLS].to_numpy(np.float32)
+        y_train_raw = splits["train"]["label"].to_numpy()
+
+        # Scaler fit — тільки на train (правило ML: val/test не бачить scaler)
+        self.scaler.fit(X_train_raw)
+
+        # Encoder fit — на ВСІХ класах з повного датасету
+        # Причина: деякі класи можуть бути тільки у val/test домах
+        # (наприклад freezer тільки в house_5) — encoder має їх знати
+        all_labels = np.concatenate([s["label"].to_numpy() for s in splits.values()])
+        self.encoder.fit(all_labels)
+
+        _log(f"  Класів після encode: {len(self.encoder.classes_)}")
+        _log(f"  Класи: {list(self.encoder.classes_)}")
+
+        # Зберігаємо параметри scaler для інференсу
+        scaler_params = {
+            "mean":  self.scaler.mean_.tolist(),
+            "scale": self.scaler.scale_.tolist(),
+            "feature_cols": FEATURE_COLS,
+            "classes": list(self.encoder.classes_),
+        }
+        scaler_path = self.out_dir / "scaler_params.json"
+        with open(scaler_path, "w") as f:
+            json.dump(scaler_params, f, indent=2)
+        _log(f"  Scaler params → {scaler_path}")
+
+        # Transform
+        X_splits: Dict[str, np.ndarray] = {}
+        y_splits: Dict[str, np.ndarray] = {}
+
+        for name, subset in splits.items():
+            X = subset[FEATURE_COLS].to_numpy(np.float32)
+            y = subset["label"].to_numpy()
+
+            X_splits[name] = self.scaler.transform(X).astype(np.float32)
+            y_splits[name] = self.encoder.transform(y).astype(np.int32)
+
+        return X_splits, y_splits
+
+    def _save(
+        self,
+        X_splits: Dict[str, np.ndarray],
+        y_splits: Dict[str, np.ndarray],
+    ) -> Dict[str, Path]:
+        """Зберігає кожен split як .npz файл."""
+        paths: Dict[str, Path] = {}
+
+        for name in ["train", "val", "test"]:
+            path = self.out_dir / f"{name}.npz"
+            np.savez_compressed(
+                path,
+                X=X_splits[name],
+                y=y_splits[name],
+            )
+            size_mb = path.stat().st_size / 1_048_576
+            _log(f"  {name:6s} → {path}  "
+                 f"X={X_splits[name].shape}  "
+                 f"y={y_splits[name].shape}  "
+                 f"[{size_mb:.1f} MB]")
+            paths[name] = path
+
+        return paths
+
+    # ------------------------------------------------------------------ #
+    #  УТИЛІТИ                                                             #
+    # ------------------------------------------------------------------ #
+
+    def _print_class_distribution(self, df: pd.DataFrame) -> None:
+        counts = df["label"].value_counts()
+        total  = len(df)
+        _log(f"\n  {'Клас':<30} {'Подій':>8}  {'%':>6}")
+        _log(f"  {'-'*46}")
+        for label, cnt in counts.items():
+            _log(f"  {label:<30} {cnt:>8,}  {cnt/total*100:>5.1f}%")
+        _log("")
