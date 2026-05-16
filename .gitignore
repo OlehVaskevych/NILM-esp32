@@ -4,6 +4,7 @@ __pycache__/
 # Дані — не комітимо
 data/raw/
 data/processed/
+reports/
 
 # Моделі — теж великі файли
 models/

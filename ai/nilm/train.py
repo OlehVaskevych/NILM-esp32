@@ -66,19 +66,23 @@ def _log(msg: str) -> None:
 # - Менший розмір моделі при кращій якості
 # - Підтримує sample_weight для балансування
 XGB_PARAMS = {
-    "n_estimators":      300,
-    "max_depth":         6,       # XGB глибина 6 ≈ RF глибина 15
-    "learning_rate":     0.1,
-    "subsample":         0.8,     # випадкова підвибірка рядків
-    "colsample_bytree":  0.8,     # випадкова підвибірка фічей
-    "min_child_weight":  10,      # регуляризація (аналог min_samples_leaf)
-    "gamma":             0.1,     # мінімальне зниження loss для розбиття
-    "reg_alpha":         0.1,     # L1 регуляризація
-    "reg_lambda":        1.0,     # L2 регуляризація
-    "n_jobs":           -1,
-    "random_state":      42,
-    "verbosity":         1,
-    "eval_metric":       "mlogloss",
+    # Збільшили до 1200 — на 600 mlogloss ще падав (0.579 на ітерації 599)
+    # early_stopping_rounds=80 зупинить якщо val не покращується 80 ітерацій
+    "n_estimators":       1200,
+    "max_depth":           6,
+    "learning_rate":       0.1,
+    "subsample":           0.8,
+    "colsample_bytree":    0.8,
+    "min_child_weight":   10,
+    "gamma":               0.1,
+    "reg_alpha":           0.1,
+    "reg_lambda":          1.0,
+    "n_jobs":             -1,
+    "random_state":        42,
+    "verbosity":           1,
+    "eval_metric":         "mlogloss",
+    # Зупиняємось якщо val mlogloss не покращується 50 ітерацій підряд
+    "early_stopping_rounds": 80,
 }
 
 # RF залишаємо як fallback і для порівняння у звіті
@@ -261,7 +265,8 @@ def train(
     _log(f"  Features dir : {feat_path}")
     _log(f"  Models dir   : {model_path}")
     _log(f"  XGB params   : n_estimators={XGB_PARAMS['n_estimators']}  "
-         f"max_depth={XGB_PARAMS['max_depth']}  lr={XGB_PARAMS['learning_rate']}")
+         f"max_depth={XGB_PARAMS['max_depth']}  lr={XGB_PARAMS['learning_rate']}  "
+         f"early_stopping={XGB_PARAMS['early_stopping_rounds']}")
     _log("=" * 60)
 
     # 1. Завантаження
@@ -289,7 +294,10 @@ def train(
         sample_weight=sample_weights,
         eval_set=[(X_val, y_val)],
         verbose=50,  # прогрес кожні 50 дерев
+        # early_stopping_rounds вже в XGB_PARAMS
     )
+    best_iter = model.best_iteration
+    _log(f"  Best iteration: {best_iter} (з 1200 можливих)")
     train_time = time.time() - t0
     _log(f"  Навчання завершено за {_fmt_sec(train_time)}")
 
