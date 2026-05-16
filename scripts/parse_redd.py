@@ -1,16 +1,19 @@
-from ai.parsers.redd_parser import ReddNilmParser, ReddNilmParserConfig
+from pathlib import Path
 
-if __name__ == "__main__":
-    config = ReddNilmParserConfig(
-        sample_rate_hz=1.0,      # 1 рядок = 1 секунда
-        active_threshold_w=10.0, # поріг активності приладу
-        houses=(1, 2, 6)         # можна додати 3,4,5 якщо захочеш
-    )
+from ai.parsers.redd_parser import ReddNilmParser
+
+def main():
+    project_root = Path(__file__).resolve().parents[1]
+
+    raw_root = project_root / 'data' / 'raw' / 'redd'
+    processed_root = project_root / 'data' / 'processed'
 
     parser = ReddNilmParser(
-        raw_path="data/raw/redd",
-        processed_path="data/processed",
-        config=config,
+        raw_root=str(raw_root),
+        processed_root=str(processed_root),
     )
 
     parser.parse_all_houses()
+
+if __name__ == "__main__":
+    main()

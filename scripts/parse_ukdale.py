@@ -1,16 +1,21 @@
-from ai.parsers.ukdale_parser import UkDaleParser, UkDaleParserConfig
+from pathlib import Path
 
-if __name__ == '__main__':
-    config = UkDaleParserConfig(
-        sample_rate_hz=1.0,
-        active_threshold_w=10.0,
-        houses=(1, 2, 3, 4, 5)
-    )
+from ai.parsers.ukdale_parser import UkDaleParser
+
+
+def main():
+    project_root = Path(__file__).resolve().parents[1]
+
+    raw_root = project_root / "data" / "raw" / "ukdale"
+    processed_root = project_root / "data" / "processed"
 
     parser = UkDaleParser(
-        raw_root='data/raw/ukdale',
-        processed_root='data/processed',
-        config=config,
+        raw_root=str(raw_root),
+        processed_root=str(processed_root),
     )
 
     parser.parse_all_houses()
+
+
+if __name__ == "__main__":
+    main()

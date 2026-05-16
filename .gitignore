@@ -1,3 +1,13 @@
 __pycache__/
 .venv/
+
+# Дані — не комітимо
 data/raw/
+data/processed/
+
+# Моделі — теж великі файли
+models/
+*.parquet
+*.h5
+*.pkl
+*.pt
