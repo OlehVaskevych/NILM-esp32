@@ -13,4 +13,6 @@ models/
 *.pkl
 *.pt
 
+.env
+
 test.py
