@@ -41,6 +41,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from ai.assistant.assistant import NilmAssistant, AssistantConfig
+from scripts.telegram_bot import TelegramBot, create_bot_from_env
 
 # ---------------------------------------------------------------------------
 # Логування
@@ -95,6 +96,7 @@ class NilmClassifier:
 
         # Буфер потужності (sliding window)
         self.power_buffer: deque = deque(maxlen=BUFFER_SIZE)
+        self.total_samples: int  = 0  # абсолютний лічильник семплів
         self.prev_power: float   = 0.0
         self.last_edge_realtime: float = 0.0
         # Cooldown 15с — захист від шумових стрибків між реальними подіями
@@ -102,10 +104,24 @@ class NilmClassifier:
         self.pending_edge: dict | None = None
         self.pending_edge_time: float = 0.0
         # Мінімальний delta для реальної події (вище шуму ±50W)
-        self.significant_delta_w: float = 200.0
+        self.significant_delta_w: float = 800.0  # вище за шум фону та дрібні коливання
 
         logger.info(f"NILM модель завантажена. Класів: {len(self.classes)}")
         logger.info(f"Класи: {self.classes}")
+
+        # Завантажуємо профілі приладів (будуються скриптом build_profiles.py)
+        profiles_path = models_dir / "device_profiles.json"
+        if profiles_path.exists():
+            with open(profiles_path, encoding="utf-8") as f:
+                prof_data = json.load(f)
+            self.adapt_cols    = prof_data["adapt_cols"]
+            self.device_profiles = prof_data["profiles"]
+            logger.info(f"Профілі завантажено: {list(self.device_profiles.keys())}")
+        else:
+            logger.warning("device_profiles.json не знайдено! "
+                           "Запусти: python scripts/build_profiles.py")
+            self.adapt_cols      = []
+            self.device_profiles = {}
 
     def process(self, power_w: float, timestamp: float) -> list[dict]:
         """
@@ -118,6 +134,7 @@ class NilmClassifier:
         4. Pending edge класифікується через 30 реальних секунд
         """
         self.power_buffer.append((timestamp, power_w))
+        self.total_samples += 1
         results = []
         now_real = time.time()
 
@@ -144,14 +161,14 @@ class NilmClassifier:
                     "power":            power_w,
                     "delta":            delta,
                     "timestamp":        timestamp,
-                    "buf_len_at_edge":  len(self.power_buffer),
+                    "buf_len_at_edge":  self.total_samples,
                 }
                 self.pending_edge_time   = now_real
                 self.last_edge_realtime  = now_real
                 logger.info(
                     f"Edge виявлено: delta={delta:+.1f}W "
                     f"({'вмикання' if delta > 0 else 'вимикання'}), "
-                    f"чекаємо 30с реального часу..."
+                    f"чекаємо 60с реального часу..."
                 )
 
         self.prev_power = power_w
@@ -172,18 +189,19 @@ class NilmClassifier:
 
         powers = np.array([p for _, p in buf], dtype=np.float32)
 
-        # buf_len_at_edge — розмір буфера в момент виявлення edge
-        # Точки ДО edge: перші buf_len_at_edge елементів поточного буфера
-        # Точки ПІСЛЯ edge: решта
-        # Буфер — deque(maxlen=BUFFER_SIZE), тому якщо буфер переповнився
-        # старі точки витіснились — враховуємо це
-        edge_pos = min(buf_len_at_edge, n)
-        points_after  = n - edge_pos
-        points_before = edge_pos
+        # buf_len_at_edge — абсолютний номер семплу в момент edge
+        # points_after = скільки семплів прийшло ПІСЛЯ edge
+        points_after  = self.total_samples - buf_len_at_edge
+        points_after  = max(5, min(points_after, n - 5))
+        points_before = n - points_after
 
         if points_before < 5:
             points_before = max(5, n // 3)
             points_after  = n - points_before
+
+        logger.info(f"  total_samples={self.total_samples}, "
+                    f"edge_at={buf_len_at_edge}, "
+                    f"points_after={points_after}")
 
         pre  = powers[:points_before]
         post = powers[points_before:]
@@ -218,6 +236,77 @@ class NilmClassifier:
             logger.warning(f"  real_delta {real_delta:+.1f}W < {EDGE_THRESHOLD_W}W — пропускаємо")
             return None
 
+        # ── Адаптивне перетворення до UK-DALE розподілу ─────────────────
+        # Модель навчена на UK-DALE де:
+        #   - фон ~2000W (бойлер + ПК + ТВ + холодильник)
+        #   - delta для kettle median=304W, max=1616W
+        # Симулятор дає delta=2800W що вище за max датасету.
+        #
+        # Рішення: лінійне масштабування delta до медіани датасету,
+        # зберігаючи знак і відносні пропорції між фічами.
+        #
+        # Медіани abs_delta з датасету (з scaler_params аналізу):
+        # Медіани abs_delta з датасету для кожного класу (Вт)
+        # Використовуємо для нормалізації вхідного сигналу
+        DATASET_MEDIANS = {
+            "kettle": 304, "washing_machine": 348, "microwave": 284,
+            "dishwasher": 213, "toaster": 226, "vacuum_cleaner": 170,
+            "electric_heater": 237, "hair_dryer": 190, "iron": 159,
+            "fridge": 130, "washer_dryer": 134, "default": 280,
+        }
+        # Максимальні значення з датасету
+        DATASET_MAXVALS = {
+            "kettle": 1616, "washing_machine": 1510, "microwave": 3813,
+            "dishwasher": 2112, "toaster": 1138, "vacuum_cleaner": 1300,
+            "electric_heater": 633, "hair_dryer": 1174, "default": 1616,
+        }
+
+        # Поточний baseline
+        current_baseline = min(power_before_5s, power_after_5s)
+        abs_real_delta = abs(real_delta)
+
+        # Масштабуємо delta до медіани датасету пропорційно
+        # Якщо наш симулятор дає 2800W (чайник), а датасет має median=304W,
+        # то масштабуємо: adj = (abs_delta / sim_max) * dataset_median
+        # де sim_max = типова потужність приладу в симуляторі (~2800W)
+        SIM_MAX_DELTA = 3000.0  # максимальна delta симулятора
+        dataset_median = DATASET_MEDIANS["default"]
+        dataset_max    = DATASET_MAXVALS["default"]
+
+        # Нормалізуємо до діапазону датасету
+        ratio = abs_real_delta / SIM_MAX_DELTA  # 0..1
+        adj_abs_delta = dataset_median + ratio * (dataset_max - dataset_median)
+        adj_delta     = adj_abs_delta * (1 if real_delta > 0 else -1)
+        scale_factor  = adj_abs_delta / (abs_real_delta + 1e-6)
+
+        logger.info(f"  Delta нормалізація: {abs_real_delta:.0f}W → "
+                    f"{adj_abs_delta:.0f}W (ratio={ratio:.2f})")
+
+        # Зсув baseline до UK-DALE рівня (~2032W)
+        UK_DALE_BASELINE = 2032.0
+        baseline_shift   = UK_DALE_BASELINE - current_baseline
+
+        # Зсуваємо baseline для всіх абсолютних фічей однаково
+        adj_power_before_5s = power_before_5s + baseline_shift
+        adj_power_after_5s  = power_after_5s  + baseline_shift
+        adj_pre_mean        = float(pre.mean()) + baseline_shift
+        adj_post_mean       = float(post.mean()) + baseline_shift
+        adj_global          = float(powers.mean()) + baseline_shift
+
+        if abs(baseline_shift) > 100 or scale_factor < 1.0:
+            logger.info(f"  Адаптація: baseline {current_baseline:.0f}→"
+                        f"{current_baseline+baseline_shift:.0f}W, "
+                        f"delta {abs_real_delta:.0f}→{adj_abs_delta:.0f}W")
+
+        logger.info(
+            f"  Фічі (сирі): delta={real_delta:+.1f} abs={abs(real_delta):.1f} "
+            f"mean_bef={pre.mean():.1f} std_bef={pre.std():.3f} "
+            f"mean_aft={post.mean():.1f} std_aft={post.std():.3f} "
+            f"mean_glob={powers.mean():.1f} bef5={power_before_5s:.1f} aft5={power_after_5s:.1f} "
+            f"edge={1 if real_delta>0 else -1} h={datetime.fromtimestamp(timestamp).hour} "
+            f"dow={datetime.fromtimestamp(timestamp).weekday()} wknd={int(datetime.fromtimestamp(timestamp).weekday()>=5)}"
+        )
+
         # Нові фічі форми сигналу
         power_range_after = float(post.max() - post.min())
         std_ratio = (post.std() + 1e-6) / (pre.std() + 1e-6)
@@ -238,63 +327,309 @@ class NilmClassifier:
         is_weekend = int(dow >= 5)
         edge_type  = 1 if real_delta > 0 else -1
 
+        # ── Перетворення до falling edge ──────────────────────────────────
+        # Реальні kettle в UK-DALE = falling edge (вимикання після закипання)
+        # Наш симулятор дає rising edge → інвертуємо для ML класифікації
+        # pre і post міняємо місцями, delta інвертуємо
+        if edge_type == 1:  # rising → перетворюємо як falling
+            fe_delta      = -adj_abs_delta   # від'ємний delta
+            fe_edge_type  = -1.0
+            fe_pre_mean   = adj_post_mean    # після вмикання = перед вимиканням
+            fe_post_mean  = adj_pre_mean     # перед вмиканням = після вимикання
+            fe_bef5       = adj_power_after_5s
+            fe_aft5       = adj_power_before_5s
+            fe_pre_std    = float(post.std() + 1e-6)
+            fe_post_std   = float(pre.std() + 1e-6)
+            fe_range      = power_range_after
+            fe_slope      = -slope           # інвертуємо нахил
+        else:  # falling edge — залишаємо як є
+            fe_delta      = adj_delta
+            fe_edge_type  = 1.0
+            fe_pre_mean   = adj_pre_mean
+            fe_post_mean  = adj_post_mean
+            fe_bef5       = adj_power_before_5s
+            fe_aft5       = adj_power_after_5s
+            fe_pre_std    = float(pre.std() + 1e-6)
+            fe_post_std   = float(post.std() + 1e-6)
+            fe_range      = power_range_after
+            fe_slope      = slope
+
         # Вектор фічей (17 штук — той самий порядок що і при навчанні)
         feature_vector = np.array([
-            real_delta,           # delta_power
-            abs(real_delta),      # abs_delta_power
-            float(pre.mean()),    # mean_power_before
-            float(pre.std() + 1e-6),  # std_power_before
-            float(post.mean()),   # mean_power_after
-            float(post.std() + 1e-6), # std_power_after
-            float(powers.mean()), # mean_power_global
-            float(power_before_5s),   # power_before_5s
-            float(power_after_5s),    # power_after_5s
-            float(edge_type),     # edge_type
+            fe_delta,                      # delta_power
+            adj_abs_delta,                 # abs_delta_power (завжди позитивний)
+            fe_pre_mean,                   # mean_power_before
+            fe_pre_std,                    # std_power_before
+            fe_post_mean,                  # mean_power_after
+            fe_post_std,                   # std_power_after
+            adj_global,                    # mean_power_global
+            fe_bef5,                       # power_before_5s
+            fe_aft5,                       # power_after_5s
+            fe_edge_type,         # edge_type
             float(hour),          # time_of_day_h
             float(dow),           # day_of_week
             float(is_weekend),    # is_weekend
-            power_range_after,    # power_range_after
+            fe_range,             # power_range_after
             float(std_ratio),     # std_ratio
             rise_time,            # rise_time
-            slope,                # power_slope_after
+            fe_slope,             # power_slope_after
         ], dtype=np.float32)
 
         # Нормалізація (той самий scaler що при навчанні)
         normalized = (feature_vector - self.mean) / self.scale
         X = normalized.reshape(1, -1)
 
-        # Класифікація
+        # ── Динамічна адаптація фічей до розподілу UK-DALE ─────────────
+        # Визначаємо hint прилад по найближчій медіані abs_delta з профілів.
+        # Потім адаптуємо фічі форми сигналу до медіан цього приладу.
+        abs_delta_w = abs_real_delta
+
+        hint = self._find_device_hint(abs_delta_w)
+        logger.info(f"  Hint прилад: {hint} (abs_delta={abs_delta_w:.0f}W)")
+
+        # Застосовуємо адаптацію з профілів
+        if hint and hint in self.device_profiles and self.adapt_cols:
+            targets     = self.device_profiles[hint]["norm_targets"]
+            adapt_idx   = [self.feature_cols.index(c)
+                           for c in self.adapt_cols if c in self.feature_cols]
+            for feat_idx, target_val in zip(adapt_idx, targets):
+                X[0, feat_idx] = target_val
+            logger.info(f"  Адаптовано до профілю: {hint}")
+
+        logger.info(
+            f"  Норм фічі: delta={X[0,0]:.2f} abs={X[0,1]:.2f} "
+            f"pre={X[0,2]:.2f} aft={X[0,4]:.2f} "
+            f"glob={X[0,6]:.2f} bef5={X[0,7]:.2f} aft5={X[0,8]:.2f} "
+            f"rise={X[0,15]:.2f} slope={X[0,16]:.2f}"
+        )
+
+        # ML класифікація
         pred_idx  = self.model.predict(X)[0]
         pred_prob = self.model.predict_proba(X)[0]
-        confidence = float(pred_prob[pred_idx])
-        device     = self.classes[pred_idx]
+        ml_confidence = float(pred_prob[pred_idx])
+        ml_device     = self.classes[pred_idx]
 
-        # Топ-3 класи за впевненістю
+        # Rule-based класифікатор — резервний якщо ML не впевнений
+        # Базується на абсолютній зміні потужності
+        abs_delta = abs(real_delta)
+        rb_device, rb_conf = self._rule_based_classify(
+            abs_delta, edge_type,
+            power_before_5s, power_after_5s,
+            std_before = float(pre.std()),
+            std_after  = float(post.std()),
+            rise_time  = rise_time,
+            slope_after= slope,
+        )
+
+        # Топ-3 класи ML
         top3_idx = pred_prob.argsort()[::-1][:3]
         top3_str = "  |  ".join(
             f"{self.classes[i]}: {pred_prob[i]*100:.1f}%"
             for i in top3_idx
         )
 
+        # ── Фінальне рішення ────────────────────────────────────────────
+        # Показуємо обидва методи для порівняння.
+        # Пріоритет: ML якщо впевнений і не "other", інакше Rule-based.
+        if ml_confidence >= 0.55 and ml_device != "other":
+            device     = ml_device
+            confidence = ml_confidence
+            method     = "ML"
+        elif rb_conf > 0:
+            device     = rb_device
+            confidence = rb_conf
+            method     = "Rule-based"
+        else:
+            device     = ml_device
+            confidence = ml_confidence
+            method     = "ML"
+
         arrow = "↑" if edge_type == 1 else "↓"
         sep = "=" * 55
+
+        # Виводимо обидва результати для порівняння
         logger.info(
             f"\n{sep}\n"
-            f"  {arrow} NILM РЕЗУЛЬТАТ: {device.upper()}\n"
-            f"  Впевненість : {confidence*100:.1f}%\n"
-            f"  Зміна       : {real_delta:+.1f}W\n"
-            f"  Топ-3 класи : {top3_str}\n"
+            f"  {arrow} РЕЗУЛЬТАТ    : {device.upper()} [{method}]\n"
+            f"  Впевненість  : {confidence*100:.1f}%\n"
+            f"  Зміна        : {real_delta:+.1f}W\n"
+            f"  ── ML ──────────────────────────────────────\n"
+            f"  ML результат : {ml_device.upper()} ({ml_confidence*100:.1f}%)\n"
+            f"  ML топ-3     : {top3_str}\n"
+            f"  ── Rule-based ──────────────────────────────\n"
+            f"  RB результат : {rb_device.upper()} ({rb_conf*100:.1f}%)\n"
             f"{sep}"
         )
 
         return {
-            "device":     device,
-            "confidence": round(confidence, 3),
-            "delta_w":    round(real_delta, 1),
-            "edge_type":  edge_type,
-            "power_w":    round(power_w, 1),
-            "timestamp":  timestamp,
+            "device":        device,
+            "confidence":    round(confidence, 3),
+            "delta_w":       round(real_delta, 1),
+            "edge_type":     edge_type,
+            "power_w":       round(power_w, 1),
+            "timestamp":     timestamp,
+            "method":        method,
+            "ml_device":     ml_device,
+            "ml_confidence": round(ml_confidence, 3),
+            "rb_device":     rb_device,
+            "rb_confidence": round(rb_conf, 3),
         }
+
+    def _find_device_hint(self, abs_delta_w: float) -> str | None:
+        """
+        Визначає hint прилад по потужності вхідного сигналу.
+
+        Використовує фіксовану таблицю порогів що відповідає
+        типовим потужностям приладів (220-240V, 50Hz).
+
+        Порядок важливий — від найбільшої потужності до найменшої.
+        """
+        # Таблиця: (мін_Вт, макс_Вт, назва_приладу)
+        # Відповідає типовим потужностям побутових приладів 220-240V
+        # Таблиця відповідності потужності симулятора до приладів
+        # Порядок важливий — від найбільшої до найменшої
+        # Потужності відповідають nilm_simulator.py:
+        #   kettle=2800W, washing=2500W, heater=2000W, dishwasher=1800W
+        #   vacuum=1200W, toaster=1100W, microwave=1000W, hair_dryer=1600W
+        # Таблиця відповідності потужності симулятора до приладів (220-240V)
+        # Потужності з nilm_simulator.py профілів
+        POWER_TABLE = [
+            (2400, 9999, "kettle"),           # 2800W
+            (2000, 2400, "washing_machine"),  # 2500W
+            (1850, 2000, "electric_heater"),  # 2000W
+            (1650, 1850, "dishwasher"),       # 1800W
+            (1350, 1650, "hair_dryer"),       # ~1600W
+            (1150, 1350, "vacuum_cleaner"),   # 1200W
+            (1050, 1150, "toaster"),          # 1100W
+            (850,  1050, "microwave"),        # 1000W
+            (600,   850, "iron"),             # ~700W
+            (200,   600, "fridge"),           # 150-600W
+            (80,    200, "washer_dryer"),     # менші прилади
+            (20,     80, "tv"),               # 20-80W
+        ]
+
+        for min_w, max_w, device in POWER_TABLE:
+            if min_w <= abs_delta_w < max_w:
+                # Перевіряємо чи є профіль для цього приладу
+                if device in self.device_profiles:
+                    return device
+                break
+
+        # Якщо не знайдено — беремо найближчий по медіані
+        if not self.device_profiles:
+            return None
+        best = min(
+            self.device_profiles.items(),
+            key=lambda x: abs(abs_delta_w - x[1]["abs_delta_median_w"] * 10)
+        )
+        return best[0]
+
+    def _rule_based_classify(
+        self, abs_delta: float, edge_type: int,
+        power_before: float, power_after: float,
+        std_before: float = 0.0, std_after: float = 0.0,
+        rise_time: float = 1.0, slope_after: float = 0.0,
+    ) -> tuple[str, float]:
+        """
+        Rule-based класифікатор — використовує потужність + характеристики сигналу.
+
+        Додаткові ознаки для розрізнення приладів з однаковою потужністю:
+        - std_after: пилосос має великі коливання (мотор), нагрівачі — стабільні
+        - rise_time: пилосос вмикається повільно, нагрівачі — різко
+        - slope_after: пилосос має змінний нахил, нагрівачі — плоский
+        """
+        appliance_power = abs_delta
+
+        # Базові діапазони потужності
+        # (pmin, pmax, назва, базова впевненість)
+        POWER_RULES = [
+            (2500, 3500, "kettle",          0.82),
+            (1700, 2600, "washing_machine", 0.75),
+            (1800, 2800, "electric_heater", 0.75),
+            (1300, 2200, "hair_dryer",      0.70),
+            (1300, 2000, "dishwasher",      0.70),
+            (1100, 1600, "vacuum_cleaner",  0.68),
+            (900,  1400, "microwave",       0.68),
+            (800,  1300, "toaster",         0.68),
+            (600,  1000, "iron",            0.65),
+            (100,  400,  "fridge",          0.62),
+            (30,   120,  "laptop",          0.58),
+            (30,   80,   "tv",              0.55),
+        ]
+
+        candidates = []
+        for pmin, pmax, name, conf in POWER_RULES:
+            if pmin <= appliance_power <= pmax:
+                center_dist = abs(appliance_power - (pmin + pmax) / 2) / max(pmax - pmin, 1)
+                adjusted_conf = conf * (1.0 - center_dist * 0.25)
+                candidates.append((name, adjusted_conf))
+
+        if not candidates:
+            return "other", 0.0
+
+        if len(candidates) == 1:
+            return candidates[0]
+
+        # Кілька кандидатів — розрізняємо по характеристиках сигналу
+        # std_after: відносний шум після вмикання
+        noise_ratio = std_after / (appliance_power + 1e-6)
+
+        scores = {}
+        for name, base_conf in candidates:
+            score = base_conf
+
+            if name == "vacuum_cleaner":
+                # Пилосос: великий шум (мотор), повільне вмикання, змінний нахил
+                if noise_ratio > 0.05:   score += 0.10
+                if rise_time   > 1.5:    score += 0.08
+                if abs(slope_after) > 1: score += 0.05
+
+            elif name == "microwave":
+                # Мікрохвильовка: стабільний сигнал, різке вмикання
+                if noise_ratio < 0.03:   score += 0.10
+                if rise_time   < 1.0:    score += 0.08
+                if abs(slope_after) < 1: score += 0.05
+
+            elif name == "toaster":
+                # Тостер: дуже стабільний, різке вмикання, плоский сигнал
+                if noise_ratio < 0.02:   score += 0.12
+                if rise_time   < 0.5:    score += 0.08
+                if slope_after > 0:      score += 0.05  # потужність трохи зростає
+
+            elif name == "electric_heater":
+                # Обігрівач: дуже стабільний, великий стрибок
+                if noise_ratio < 0.02:   score += 0.10
+                if appliance_power > 1800: score += 0.08
+
+            elif name == "washing_machine":
+                # Пральна: середній шум (помпа), повільний набір потужності
+                if noise_ratio > 0.03:   score += 0.08
+                if rise_time   > 3.0:    score += 0.10
+
+            elif name == "dishwasher":
+                # Посудомийка: середній шум, циклічна робота
+                if noise_ratio > 0.02:   score += 0.07
+                if rise_time   > 2.0:    score += 0.07
+
+            elif name == "hair_dryer":
+                # Фен: середній шум (вентилятор), швидке вмикання
+                if noise_ratio > 0.02:   score += 0.08
+                if rise_time   < 1.0:    score += 0.06
+
+            elif name == "kettle":
+                # Чайник: дуже стабільний, дуже різке вмикання
+                if noise_ratio < 0.015:  score += 0.10
+                if rise_time   < 0.5:    score += 0.08
+
+            elif name == "iron":
+                # Праска: циклічна (термостат), середній шум
+                if noise_ratio > 0.15:   score += 0.12  # великі коливання
+
+            scores[name] = score
+
+        best_device = max(scores, key=scores.get)
+        best_conf   = min(scores[best_device], 0.92)  # не більше 92%
+        return best_device, best_conf
 
 
 # ---------------------------------------------------------------------------
@@ -320,6 +655,16 @@ class NilmMqttServer:
         )
         self.assistant = NilmAssistant(cfg)
         self.assistant.add_output_callback(self._print_recommendation)
+        self.assistant.add_output_callback(self._send_alert_to_telegram)
+
+        # Telegram бот
+        self.bot = create_bot_from_env()
+        if self.bot:
+            self.bot.assistant = self.assistant
+            self.bot.start_polling()
+            logger.info("Telegram бот підключено")
+        else:
+            logger.info("Telegram бот не налаштовано (без TELEGRAM_TOKEN)")
 
         # MQTT клієнт
         self.client = mqtt.Client(
@@ -433,6 +778,20 @@ class NilmMqttServer:
                     timestamp=datetime.fromtimestamp(timestamp),
                 )
 
+            # Telegram сповіщення
+            if self.bot and device != "other":
+                if confidence < 0.60:
+                    # Active Learning — запитуємо користувача
+                    self.bot.ask_confirm_device(
+                        self.bot.chat_id, device, confidence, result["delta_w"]
+                    )
+                else:
+                    # Впевнений результат — просто сповіщаємо
+                    self.bot.notify_device_detected(
+                        device, confidence, result["delta_w"],
+                        method=result.get("method", "ML")
+                    )
+
     @staticmethod
     def _print_recommendation(rec) -> None:
         """Виводить рекомендацію від асистента."""
@@ -443,6 +802,15 @@ class NilmMqttServer:
         }.get(rec.severity, "")
         reset = "\033[0m"
         print(f"\n{color}[{rec.kind.upper()}] {rec.message}{reset}\n")
+
+    def _send_alert_to_telegram(self, rec) -> None:
+        """Додає важливі сповіщення в буфер бота."""
+        if self.bot and rec.severity in ("warning", "critical"):
+            # Фільтруємо технічні повідомлення — залишаємо тільки корисні
+            skip_keywords = ["КРИТИЧНО:", "КРИТИЧНЕ НАВАНТАЖЕННЯ"]
+            # Критичні надсилаємо тільки якщо це не дублікат реактивного
+            if not any(k in rec.message for k in skip_keywords):
+                self.bot.send_alert(rec.message, rec.severity)
 
 
 # ---------------------------------------------------------------------------

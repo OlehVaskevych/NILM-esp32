@@ -229,18 +229,24 @@ class NilmPreprocessor:
             df.loc[df["label"].isin(rare), "label"] = "other"
 
         # Обмежуємо washing_machine: 244k → 50k
-        # Проблема: 27.5% train = washing_machine → модель "притягує"
-        # схожі прилади (vacuum_cleaner, hair_dryer) до цього класу
+        # Стратифіковано по baseline щоб покрити обидва сценарії
         wm_max = 50_000
         wm_mask = df["label"] == "washing_machine"
         wm_count = wm_mask.sum()
         if wm_count > wm_max:
-            wm_idx = df[wm_mask].sample(
-                n=wm_max, random_state=42
-            ).index
-            drop_idx = df[wm_mask].index.difference(wm_idx)
+            wm_df   = df[wm_mask]
+            wm_low  = wm_df[wm_df["mean_power_global"] < 500]
+            wm_high = wm_df[wm_df["mean_power_global"] >= 500]
+            n_low   = min(wm_max // 2, len(wm_low))
+            n_high  = min(wm_max - n_low, len(wm_high))
+            keep_idx = pd.concat([
+                wm_low.sample(n=n_low, random_state=42),
+                wm_high.sample(n=n_high, random_state=42),
+            ]).index
+            drop_idx = wm_df.index.difference(keep_idx)
             df = df.drop(index=drop_idx).reset_index(drop=True)
-            _log(f"  washing_machine: {wm_count:,} → {wm_max:,} (обмеження домінування)")
+            _log(f"  washing_machine: {wm_count:,} → {n_low+n_high:,} "
+                 f"(low={n_low:,} high={n_high:,})")
 
         return df
 
@@ -297,10 +303,10 @@ class NilmPreprocessor:
         """
         Undersampling класу 'other' до other_max_samples.
 
-        Важливо: робимо це до house-based split щоб зберегти
-        пропорційний розподіл other по домах.
-        Стратифікований undersample: беремо рівну кількість other
-        з кожного дому щоб не знищити представленість окремих домів.
+        Стратегія: стратифікований undersample по рівню фонового споживання.
+        Половина прикладів other береться з low baseline (<500W, сценарій генератора),
+        половина з high baseline (>500W, сценарій міської мережі).
+        Це дозволяє моделі навчитись розпізнавати прилади в обох сценаріях.
         """
         rng = np.random.default_rng(self.config.random_seed)
 
@@ -313,26 +319,30 @@ class NilmPreprocessor:
         if len(other_df) <= target:
             return df
 
-        # Стратифікований sample по house_id + dataset
-        # щоб зберегти розподіл домів у 'other'
-        other_sampled = (
-            other_df
-            .groupby(["dataset", "house_id"], group_keys=False)
-            .apply(
-                lambda g: g.sample(
-                    n=max(1, int(target * len(g) / len(other_df))),
-                    random_state=self.config.random_seed,
-                )
-            )
-        )
+        half = target // 2
 
-        # Якщо через округлення вийшло більше target — обрізаємо
-        if len(other_sampled) > target:
-            idx = rng.choice(len(other_sampled), target, replace=False)
-            other_sampled = other_sampled.iloc[idx]
+        # Low baseline: генератор/eco-flow сценарій (<500W фону)
+        low_mask  = other_df["mean_power_global"] < 500
+        low_df    = other_df[low_mask]
+        high_df   = other_df[~low_mask]
+
+        _log(f"  other low baseline (<500W): {len(low_df):,}")
+        _log(f"  other high baseline (>500W): {len(high_df):,}")
+
+        # Беремо по половині з кожної групи (або менше якщо не вистачає)
+        n_low  = min(half, len(low_df))
+        n_high = min(target - n_low, len(high_df))
+        # Якщо low не вистачає — доповнюємо з high
+        if n_low < half:
+            n_high = min(target - n_low, len(high_df))
+
+        low_sampled  = low_df.sample(n=n_low,  random_state=self.config.random_seed)
+        high_sampled = high_df.sample(n=n_high, random_state=self.config.random_seed)
+        other_sampled = pd.concat([low_sampled, high_sampled], ignore_index=True)
+
+        _log(f"  Взято low: {n_low:,}, high: {n_high:,} → разом: {len(other_sampled):,}")
 
         result = pd.concat([rest_df, other_sampled], ignore_index=True)
-        # Перемішуємо щоб other і не-other не йшли блоками
         result = result.sample(frac=1, random_state=self.config.random_seed).reset_index(drop=True)
         return result
 

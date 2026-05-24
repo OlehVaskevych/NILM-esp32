@@ -71,64 +71,73 @@ class ApplianceProfile:
             self.label = self.name
 
 
+# Потужності відповідають UK-DALE (220-240V UK мережа)
 PROFILES: dict[str, ApplianceProfile] = {
     "kettle": ApplianceProfile(
-        name="kettle", power_w=2200, noise_pct=0.015,
-        rise_s=0.5,  # різкий стрибок
+        name="kettle", power_w=2800, noise_pct=0.01,
+        rise_s=0.3,   # дуже різке вмикання, ідеально стабільний
         label="kettle"
     ),
     "washing_machine": ApplianceProfile(
-        name="washing_machine", power_w=1800, noise_pct=0.08,
-        rise_s=8.0,  # повільний набір
-        has_cycles=True, cycle_amp=400, cycle_period=30,
+        name="washing_machine", power_w=2500, noise_pct=0.12,
+        rise_s=10.0,  # повільний набір, великий шум (помпа)
+        has_cycles=True, cycle_amp=800, cycle_period=25,
         label="washing_machine"
     ),
     "microwave": ApplianceProfile(
-        name="microwave", power_w=1000, noise_pct=0.03,
-        rise_s=0.5,
+        name="microwave", power_w=1000, noise_pct=0.02,
+        rise_s=0.3,   # різке вмикання, стабільний сигнал
         label="microwave"
     ),
     "dishwasher": ApplianceProfile(
-        name="dishwasher", power_w=1500, noise_pct=0.06,
-        rise_s=3.0,
-        has_cycles=True, cycle_amp=200, cycle_period=45,
+        name="dishwasher", power_w=1800, noise_pct=0.08,
+        rise_s=4.0,
+        has_cycles=True, cycle_amp=400, cycle_period=40,
         label="dishwasher"
     ),
     "toaster": ApplianceProfile(
-        name="toaster", power_w=1000, noise_pct=0.02,
-        rise_s=1.0,
+        name="toaster", power_w=1100, noise_pct=0.01,
+        rise_s=0.5,   # стабільний нагрівач
         label="toaster"
     ),
     "vacuum_cleaner": ApplianceProfile(
-        name="vacuum_cleaner", power_w=1200, noise_pct=0.10,
-        rise_s=2.0,
-        has_cycles=True, cycle_amp=150, cycle_period=5,
+        name="vacuum_cleaner", power_w=1200, noise_pct=0.15,
+        rise_s=2.5,   # повільне вмикання, великий шум мотора
+        has_cycles=True, cycle_amp=250, cycle_period=4,
         label="vacuum_cleaner"
     ),
     "electric_heater": ApplianceProfile(
-        name="electric_heater", power_w=2000, noise_pct=0.01,
-        rise_s=0.5,
+        name="electric_heater", power_w=2000, noise_pct=0.005,
+        rise_s=0.3,   # миттєве, найстабільніший сигнал
         label="electric_heater"
     ),
     "fridge": ApplianceProfile(
-        name="fridge", power_w=150, noise_pct=0.05,
-        rise_s=2.0,
+        name="fridge", power_w=150, noise_pct=0.06,
+        rise_s=3.0,
         label="fridge"
     ),
     "hair_dryer": ApplianceProfile(
-        name="hair_dryer", power_w=1500, noise_pct=0.04,
-        rise_s=0.5,
+        name="hair_dryer", power_w=1600, noise_pct=0.06,
+        rise_s=0.8,
+        has_cycles=True, cycle_amp=100, cycle_period=8,
         label="hair_dryer"
     ),
     "iron": ApplianceProfile(
-        name="iron", power_w=2000, noise_pct=0.03,
-        rise_s=1.0,
-        has_cycles=True, cycle_amp=800, cycle_period=20,  # термостат
+        name="iron", power_w=2000, noise_pct=0.02,
+        rise_s=0.5,
+        has_cycles=True, cycle_amp=1200, cycle_period=18,
         label="iron"
     ),
 }
 
-BASELINE_W = 150.0  # холодильник завжди
+# Базове споживання будинку — UK-DALE будинки мають ~2000W постійного фону
+# (комп'ютери, телевізори, світло, бойлер, холодильник тощо)
+# Це критично для правильної нормалізації фічей моделлю
+BASELINE_W        = 200.0   # холодильник + освітлення
+BASELINE_NOISE    = 0.02    # 2% шум — стабільний фон
+# Реалістичний фон будинку як в UK-DALE (~2000W)
+BACKGROUND_POWER  = 1800.0  # бойлер + ПК + телевізор
+BACKGROUND_NOISE  = 0.02    # 2% коливання (не 15%!)
 
 
 # ---------------------------------------------------------------------------
@@ -144,7 +153,10 @@ def generate_power(
     Генерує реалістичне значення потужності з шумом та перехідними процесами.
     active_appliances: {name: target_power}
     """
-    total = BASELINE_W
+    # Реалістичний шум baseline (~8%) для ненульового std_power_before
+    baseline_noise   = BASELINE_W * BASELINE_NOISE * (random.random() * 2 - 1)
+    background_noise = BACKGROUND_POWER * BACKGROUND_NOISE * (random.random() * 2 - 1)
+    total = BASELINE_W + baseline_noise + BACKGROUND_POWER + background_noise
 
     for name, target_power in active_appliances.items():
         profile = PROFILES.get(name)
@@ -207,10 +219,10 @@ SCENARIOS: dict[str, Scenario] = {
             Step("wait",    duration=65),
             Step("comment", message="Вмикаємо чайник"),
             Step("on",      appliance="kettle"),
-            Step("wait",    duration=130),  # post-вікно
+            Step("wait",    duration=130),  # post-вікно для rising edge
             Step("comment", message="Вимикаємо чайник"),
             Step("off",     appliance="kettle"),
-            Step("wait",    duration=30),
+            Step("wait",    duration=70),   # post-вікно для falling edge (було 30)
         ]
     ),
 
@@ -224,7 +236,7 @@ SCENARIOS: dict[str, Scenario] = {
             Step("wait",    duration=130),
             Step("comment", message="Вимикаємо пральну машину"),
             Step("off",     appliance="washing_machine"),
-            Step("wait",    duration=30),
+            Step("wait",    duration=70),
         ]
     ),
 
@@ -270,7 +282,7 @@ SCENARIOS: dict[str, Scenario] = {
             Step("wait",    duration=130),
             Step("comment", message="Вимикаємо мікрохвильовку"),
             Step("off",     appliance="microwave"),
-            Step("wait",    duration=30),
+            Step("wait",    duration=70),
         ]
     ),
 

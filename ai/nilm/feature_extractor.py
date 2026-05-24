@@ -388,8 +388,11 @@ class NilmFeatureExtractor:
         # 2. std_ratio: std_after / std_before
         # Стабільний прилад (чайник): std_after ≈ std_before → ratio ≈ 1
         # Нестабільний (пральна): std_after >> std_before → ratio >> 1
-        std_ratio = (after_mat.std(axis=1) + 1e-6) / (before_mat.std(axis=1) + 1e-6)
-        std_ratio = std_ratio.astype(np.float32)
+        # std_ratio: використовуємо log для уникнення outliers
+        # Звичайний std_ratio має scale=3.7M через outliers → марна фіча
+        # log_std_ratio: log(std_after/std_before) стабільніший
+        raw_std_ratio = (after_mat.std(axis=1) + 1e-6) / (before_mat.std(axis=1) + 1e-6)
+        std_ratio = np.log1p(np.clip(raw_std_ratio, 0, 1000)).astype(np.float32)
 
         # 3. rise_time: скільки секунд від edge до піку потужності
         # Чайник, тостер: різкий стрибок → rise_time малий (1-3с)
