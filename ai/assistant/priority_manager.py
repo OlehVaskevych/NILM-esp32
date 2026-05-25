@@ -239,26 +239,63 @@ class PriorityManager:
         return new_total, msg
 
     def suggest_time_shift(
-        self, device: str, current_hour: int
+        self,
+        device: str,
+        current_hour: int,
+        active_devices: Optional[Dict[str, float]] = None,
     ) -> Optional[str]:
         """
-        Пропонує кращий час для ввімкнення приладу.
-        Повертає пораду або None якщо немає кращого варіанту.
+        Динамічна порада — коли краще увімкнути прилад.
+
+        Якщо є активні прилади — чекаємо поки вони завершать роботу.
+        Інакше пропонуємо найближчий непіковий час.
         """
+        from datetime import datetime, timedelta
+
         profile = self.get_profile(device)
         if not profile.can_defer:
             return None
 
-        # Пік споживання зазвичай 7-9 і 18-21
-        # Рекомендуємо нічний/денний час коли менше навантаження
-        off_peak = [0, 1, 2, 3, 4, 5, 13, 14, 15, 16]
-        if current_hour not in off_peak and profile.can_defer:
-            best_hour = min(
-                [h for h in profile.peak_hours if h in off_peak],
-                default=None
-            )
-            if best_hour is None:
-                best_hour = 14  # середина дня
+        now = datetime.now()
+
+        # Якщо є активні прилади — визначаємо коли вони закінчать
+        if active_devices:
+            # Знаходимо прилад що закінчить найраніше
+            soonest_end = None
+            for active_dev in active_devices:
+                active_profile = self.get_profile(active_dev)
+                # Типова тривалість роботи приладу
+                end_time = now + timedelta(minutes=active_profile.typical_min)
+                if soonest_end is None or end_time < soonest_end:
+                    soonest_end = end_time
+
+            if soonest_end:
+                # Округляємо до 5 хвилин
+                minutes_left = int((soonest_end - now).total_seconds() / 60) + 2
+                if minutes_left < 60:
+                    return (
+                        f"💡 Рекомендую увімкнути {profile.description} "
+                        f"через ~{minutes_left} хв — після завершення активних приладів"
+                    )
+                else:
+                    end_str = soonest_end.strftime("%H:%M")
+                    return (
+                        f"💡 Рекомендую увімкнути {profile.description} "
+                        f"після {end_str} — менше навантаження на генератор"
+                    )
+
+        # Немає активних — пропонуємо непіковий час
+        off_peak = [0, 1, 2, 3, 4, 5, 10, 11, 13, 14, 15, 16]
+        if current_hour not in off_peak:
+            # Знаходимо найближчий непіковий час
+            for delta_h in range(1, 12):
+                candidate = (current_hour + delta_h) % 24
+                if candidate in off_peak:
+                    best_hour = candidate
+                    break
+            else:
+                best_hour = 14
+
             return (
                 f"💡 Рекомендую перенести {profile.description} "
                 f"на {best_hour:02d}:00 — менше навантаження на генератор"

@@ -153,7 +153,9 @@ class RecommendationEngine:
 
         # Пропонуємо часовий зсув якщо прилад відкладаємий
         hour = snapshot.timestamp.hour
-        time_suggestion = self.priority.suggest_time_shift(device, hour)
+        time_suggestion = self.priority.suggest_time_shift(
+            device, hour, active_devices=snapshot.active_devices
+        )
         if time_suggestion:
             recs.append(Recommendation(
                 kind="planning", severity="info",

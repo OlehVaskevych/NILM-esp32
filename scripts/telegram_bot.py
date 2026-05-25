@@ -84,10 +84,11 @@ class TelegramAPI:
             headers={"Content-Type": "application/json"},
         )
         try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with urllib.request.urlopen(req, timeout=35) as resp:
                 return json.loads(resp.read())
         except Exception as e:
-            logger.error(f"Telegram API error ({method}): {e}")
+            if "timed out" not in str(e).lower():
+                logger.error(f"Telegram API error ({method}): {e}")
             return {}
 
     def send_message(
@@ -106,7 +107,7 @@ class TelegramAPI:
             data["reply_markup"] = reply_markup
         return self._post("sendMessage", data)
 
-    def get_updates(self, timeout: int = 30) -> list:
+    def get_updates(self, timeout: int = 25) -> list:
         data = {
             "offset":  self.offset,
             "timeout": timeout,
@@ -448,13 +449,17 @@ class TelegramBot:
     # ── Сповіщення ──────────────────────────────────────────────────────
 
     def send_alert(self, message: str, severity: str = "info") -> None:
-        """Додає alert до буфера для об'єднання."""
+        """Додає alert до буфера — надсилається разом з device notify."""
         icons = {"critical": "🔴", "warning": "🟡", "info": "🟢"}
         icon  = icons.get(severity, "ℹ️")
-        # Не буферизуємо — alert надсилається окремо тільки якщо
-        # немає pending device notification
+        # Фільтруємо технічні дублікати
+        SKIP = [
+            "КРИТИЧНЕ НАВАНТАЖЕННЯ",
+            "КРИТИЧНО:",
+        ]
+        if any(s in message for s in SKIP):
+            return  # ці покриваються device notify
         with self._buffer_lock:
-            # Зберігаємо alert щоб приєднати до наступного device notify
             self._msg_buffer.append(("alert", severity, f"{icon} {message}"))
             self._schedule_flush()
 
@@ -497,32 +502,44 @@ class TelegramBot:
         # Групуємо: device + alerts разом
         device_lines = []
         alert_lines  = []
+        seen_alerts  = set()  # для дедублікації
 
         for item in buffer:
             if item[0] == "device":
-                device_lines.append(item[5])  # готовий рядок
+                device_lines.append(item[5])
             elif item[0] == "alert":
-                # Фільтруємо дублікати
                 line = item[2]
-                if line not in alert_lines:
+                # Дедублікація по ключовим словам
+                key = line[2:50]  # без іконки, перші 50 символів
+                if key not in seen_alerts:
+                    seen_alerts.add(key)
                     alert_lines.append(line)
 
-        # Якщо є device + alerts — об'єднуємо в одне повідомлення
+        # Для alerts залишаємо тільки найважливіші
+        # (перевантаження + рекомендація, без дублів)
+        filtered_alerts = []
+        has_overload = False
+        has_plan     = False
+        for line in alert_lines:
+            if "призведе до перевантаження" in line and not has_overload:
+                has_overload = True
+                filtered_alerts.append(line)
+            elif "Рекомендую" in line and not has_plan:
+                has_plan = True
+                filtered_alerts.append(line)
+            elif "УВАГА" in line or "наближаємось" in line:
+                filtered_alerts.append(line)
+
+        # Об'єднуємо в одне повідомлення
         SEP = "\n"
-        if device_lines and alert_lines:
-            text = SEP.join(device_lines) + SEP + SEP.join(alert_lines)
+        if device_lines and filtered_alerts:
+            text = SEP.join(device_lines) + SEP + SEP.join(filtered_alerts)
             self.send(self.chat_id, text)
         elif device_lines:
             self.send(self.chat_id, SEP.join(device_lines))
-        elif alert_lines:
-            # Тільки alerts без device — об'єднуємо але пропускаємо дублі
-            # Беремо тільки найсерйозніший
-            critical = [a for a in alert_lines if "🔴" in a]
-            warning  = [a for a in alert_lines if "🟡" in a]
-            if critical:
-                self.send(self.chat_id, critical[0])
-            elif warning:
-                self.send(self.chat_id, warning[0])
+        elif filtered_alerts:
+            # Тільки alerts без device
+            self.send(self.chat_id, SEP.join(filtered_alerts[:2]))
 
     def send(self, chat_id: str, text: str,
              reply_markup: Optional[dict] = None) -> None:

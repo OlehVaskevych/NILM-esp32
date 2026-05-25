@@ -439,6 +439,8 @@ class NilmSimulator:
         print(f"{C}  {scenario.description}{W}")
         print(f"{C}  Загальний час: ~{adjusted:.0f}с (швидкість {self.speed}x){W}")
         print(f"{BOLD}{C}{'='*55}{W}\n")
+        print(f"{Y}Починаємо через 3с...{W}")
+        time.sleep(3)
 
         try:
             for step in scenario.steps:
@@ -480,25 +482,24 @@ class NilmSimulator:
         print(f"{G}{'='*55}{W}\n")
 
     def _wait_with_progress(self, real_s: float, sim_s: int) -> None:
-        """Чекає з прогрес-баром."""
+        """Чекає з прогрес-баром (оновлює той самий рядок)."""
         bar_w = 40
         start = time.time()
         while True:
             elapsed = time.time() - start
             if elapsed >= real_s:
                 break
-            pct    = min(elapsed / real_s, 1.0)
-            filled = int(bar_w * pct)
-            bar    = "█" * filled + "░" * (bar_w - filled)
+            pct       = min(elapsed / real_s, 1.0)
+            filled    = int(bar_w * pct)
+            bar       = "\u2588" * filled + "\u2591" * (bar_w - filled)
             remaining = real_s - elapsed
-            sys.stdout.write(
-                f"\r  [{bar}] {elapsed:.0f}/{real_s:.0f}с  "
-                f"(~{remaining:.0f}с залишилось)"
+            print(
+                f"  [{bar}] {elapsed:.0f}/{real_s:.0f}\u0441  "
+                f"(~{remaining:.0f}\u0441 \u0437\u0430\u043b\u0438\u0448\u0438\u043b\u043e\u0441\u044c)  ",
+                end="\r", flush=True,
             )
-            sys.stdout.flush()
             time.sleep(0.5)
-        sys.stdout.write("\r" + " " * 70 + "\r")
-        sys.stdout.flush()
+        print(" " * 75, end="\r", flush=True)
 
 
 # ---------------------------------------------------------------------------

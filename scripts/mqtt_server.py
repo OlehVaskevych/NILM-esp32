@@ -780,16 +780,18 @@ class NilmMqttServer:
 
             # Telegram сповіщення
             if self.bot and device != "other":
-                if confidence < 0.60:
-                    # Active Learning — запитуємо користувача
+                ml_conf   = result.get("ml_confidence", confidence)
+                method    = result.get("method", "ML")
+                # Active Learning: питаємо якщо ML < 60% (завжди)
+                should_ask = ml_conf < 0.60
+                if should_ask:
                     self.bot.ask_confirm_device(
                         self.bot.chat_id, device, confidence, result["delta_w"]
                     )
                 else:
-                    # Впевнений результат — просто сповіщаємо
                     self.bot.notify_device_detected(
                         device, confidence, result["delta_w"],
-                        method=result.get("method", "ML")
+                        method=method,
                     )
 
     @staticmethod
@@ -804,13 +806,36 @@ class NilmMqttServer:
         print(f"\n{color}[{rec.kind.upper()}] {rec.message}{reset}\n")
 
     def _send_alert_to_telegram(self, rec) -> None:
-        """Додає важливі сповіщення в буфер бота."""
-        if self.bot and rec.severity in ("warning", "critical"):
-            # Фільтруємо технічні повідомлення — залишаємо тільки корисні
-            skip_keywords = ["КРИТИЧНО:", "КРИТИЧНЕ НАВАНТАЖЕННЯ"]
-            # Критичні надсилаємо тільки якщо це не дублікат реактивного
-            if not any(k in rec.message for k in skip_keywords):
-                self.bot.send_alert(rec.message, rec.severity)
+        """Додає важливі сповіщення в буфер бота.
+
+        Правила фільтрації:
+        - КРИТИЧНЕ НАВАНТАЖЕННЯ і КРИТИЧНО → пропускаємо
+          (ця інфа є в device notify)
+        - Звіт → пропускаємо (занадто часто)
+        - Вмикання X призведе → залишаємо (корисно)
+        - Рекомендую увімкнути через X хв → залишаємо (корисно)
+        - Навантаження X% → залишаємо раз на cooldown
+        """
+        if not self.bot:
+            return
+        if rec.severity not in ("warning", "critical", "info"):
+            return
+
+        SKIP = [
+            "КРИТИЧНО:",
+            "КРИТИЧНЕ НАВАНТАЖЕННЯ",
+            "Звіт за",
+            "УВАГА:",
+        ]
+        # Пропускаємо технічні дублікати
+        if any(k in rec.message for k in SKIP):
+            return
+
+        # Info надсилаємо тільки planning рекомендації
+        if rec.severity == "info" and rec.kind != "planning":
+            return
+
+        self.bot.send_alert(rec.message, rec.severity)
 
 
 # ---------------------------------------------------------------------------
