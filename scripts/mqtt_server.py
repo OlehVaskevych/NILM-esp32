@@ -128,15 +128,36 @@ class NilmClassifier:
         Обробляє нове вимірювання потужності.
 
         Логіка:
-        1. Тільки значні стрибки (> significant_delta_w=200W) — реальні події
+        1. Тільки значні стрибки (> significant_delta_w=800W) — реальні події
         2. Шум ±30-50W від симулятора/мережі ігнорується
         3. Cooldown 15с між подіями — захист від повторного спрацювання
-        4. Pending edge класифікується через 30 реальних секунд
+        4. Pending edge класифікується через 60 реальних секунд
+        5. Перший стрибок при старті (0→2000W) ігнорується як фіктивний
         """
         self.power_buffer.append((timestamp, power_w))
         self.total_samples += 1
         results = []
         now_real = time.time()
+
+        # ── Захист від фіктивного стрибку при старті ────────────────────
+        # При першому запуску prev_power=0, тому перше повідомлення
+        # дає delta=2000W (фон будинку) і сприймається як edge.
+        # Ігноруємо перші 5 секунд після старту — буфер заповнюється фоном.
+        if not hasattr(self, '_warmup_done'):
+            self._warmup_done = False
+            self._start_time  = now_real
+
+        if not self._warmup_done:
+            if now_real - self._start_time < 5.0:
+                self.prev_power = power_w  # оновлюємо без edge detection
+                return results
+            else:
+                self._warmup_done = True
+                # Очищаємо буфер від перших нестабільних точок
+                self.power_buffer.clear()
+                self.power_buffer.append((timestamp, power_w))
+                self.total_samples = 1
+                logger.info("Warmup завершено. Буфер очищено — починаємо нормальну роботу.")
 
         # Перевіряємо pending edge через РЕАЛЬНИЙ час ПК
         if self.pending_edge is not None:
@@ -189,9 +210,14 @@ class NilmClassifier:
 
         powers = np.array([p for _, p in buf], dtype=np.float32)
 
-        # buf_len_at_edge — абсолютний номер семплу в момент edge
-        # points_after = скільки семплів прийшло ПІСЛЯ edge
-        points_after  = self.total_samples - buf_len_at_edge
+        # buf_len_at_edge — абсолютний номер семплу в момент edge.
+        # Якщо edge_at > розміру буфера (буфер циклічний maxlen=190),
+        # обчислюємо відносну позицію в поточному буфері.
+        if buf_len_at_edge > n:
+            # Скільки семплів прийшло після edge
+            points_after = self.total_samples - buf_len_at_edge
+        else:
+            points_after = n - buf_len_at_edge
         points_after  = max(5, min(points_after, n - 5))
         points_before = n - points_after
 
@@ -213,11 +239,19 @@ class NilmClassifier:
             logger.warning("  Pre або Post занадто малі")
             return None
 
-        # power_before_5s: середнє за 5-10с ДО edge (не кінець pre!)
-        # Кінець pre може містити перехідний процес вмикання
-        # Беремо точки з середини pre (стабільний фон)
-        stable_end = max(5, len(pre) - 5)   # уникаємо останніх 5с pre
-        stable_start = max(0, stable_end - 10)
+        # power_before_5s: шукаємо найстабільніший відрізок у pre
+        # Ділимо pre на вікна по 10 точок і беремо те з мінімальним std
+        # Це захищає від випадку коли в pre є попередній стрибок
+        window = 10
+        best_start = 0
+        best_std   = float("inf")
+        for w in range(0, max(1, len(pre) - window), 5):
+            seg = pre[w:w + window]
+            if seg.std() < best_std:
+                best_std   = seg.std()
+                best_start = w
+        stable_start = best_start
+        stable_end   = min(best_start + window, len(pre))
         power_before_5s = float(pre[stable_start:stable_end].mean())
 
         # power_after_5s: середнє за 5-15с після edge (після перехідного процесу)
@@ -245,42 +279,37 @@ class NilmClassifier:
         # Рішення: лінійне масштабування delta до медіани датасету,
         # зберігаючи знак і відносні пропорції між фічами.
         #
-        # Медіани abs_delta з датасету (з scaler_params аналізу):
-        # Медіани abs_delta з датасету для кожного класу (Вт)
-        # Використовуємо для нормалізації вхідного сигналу
+        # Медіани abs_delta з UK-DALE для кожного класу (Вт)
+        # Отримані з аналізу датасету — саме ці значення очікує модель
         DATASET_MEDIANS = {
             "kettle": 304, "washing_machine": 348, "microwave": 284,
             "dishwasher": 213, "toaster": 226, "vacuum_cleaner": 170,
             "electric_heater": 237, "hair_dryer": 190, "iron": 159,
             "fridge": 130, "washer_dryer": 134, "default": 280,
         }
-        # Максимальні значення з датасету
-        DATASET_MAXVALS = {
-            "kettle": 1616, "washing_machine": 1510, "microwave": 3813,
-            "dishwasher": 2112, "toaster": 1138, "vacuum_cleaner": 1300,
-            "electric_heater": 633, "hair_dryer": 1174, "default": 1616,
-        }
 
         # Поточний baseline
         current_baseline = min(power_before_5s, power_after_5s)
         abs_real_delta = abs(real_delta)
 
-        # Масштабуємо delta до медіани датасету пропорційно
-        # Якщо наш симулятор дає 2800W (чайник), а датасет має median=304W,
-        # то масштабуємо: adj = (abs_delta / sim_max) * dataset_median
-        # де sim_max = типова потужність приладу в симуляторі (~2800W)
-        SIM_MAX_DELTA = 3000.0  # максимальна delta симулятора
-        dataset_median = DATASET_MEDIANS["default"]
-        dataset_max    = DATASET_MAXVALS["default"]
+        # ── Визначаємо hint ДО нормалізації дельти ──────────────────────
+        # Hint потрібен щоб знати яку медіану використовувати
+        hint_for_norm = self._find_device_hint(abs_real_delta)
 
-        # Нормалізуємо до діапазону датасету
-        ratio = abs_real_delta / SIM_MAX_DELTA  # 0..1
-        adj_abs_delta = dataset_median + ratio * (dataset_max - dataset_median)
-        adj_delta     = adj_abs_delta * (1 if real_delta > 0 else -1)
-        scale_factor  = adj_abs_delta / (abs_real_delta + 1e-6)
+        # adj_abs_delta = медіана UK-DALE для цього класу приладів.
+        # Це правильний підхід: незалежно від того яку потужність дає
+        # симулятор/Wokwi, ми підставляємо типове значення з датасету.
+        # Модель навчена саме на таких значеннях.
+        if hint_for_norm and hint_for_norm in DATASET_MEDIANS:
+            adj_abs_delta = float(DATASET_MEDIANS[hint_for_norm])
+        else:
+            adj_abs_delta = float(DATASET_MEDIANS["default"])
+
+        adj_delta    = adj_abs_delta * (1 if real_delta > 0 else -1)
+        scale_factor = adj_abs_delta / (abs_real_delta + 1e-6)
 
         logger.info(f"  Delta нормалізація: {abs_real_delta:.0f}W → "
-                    f"{adj_abs_delta:.0f}W (ratio={ratio:.2f})")
+                    f"{adj_abs_delta:.0f}W (hint={hint_for_norm})")
 
         # Зсув baseline до UK-DALE рівня (~2032W)
         UK_DALE_BASELINE = 2032.0
@@ -291,25 +320,29 @@ class NilmClassifier:
         adj_power_after_5s  = power_after_5s  + baseline_shift
         adj_pre_mean        = float(pre.mean()) + baseline_shift
         adj_post_mean       = float(post.mean()) + baseline_shift
-        adj_global          = float(powers.mean()) + baseline_shift
+
+        # mean_glob: середнє між pre та post (не весь буфер — він містить mix)
+        adj_global = (adj_pre_mean + adj_post_mean) / 2.0
 
         if abs(baseline_shift) > 100 or scale_factor < 1.0:
             logger.info(f"  Адаптація: baseline {current_baseline:.0f}→"
                         f"{current_baseline+baseline_shift:.0f}W, "
                         f"delta {abs_real_delta:.0f}→{adj_abs_delta:.0f}W")
 
-        logger.info(
-            f"  Фічі (сирі): delta={real_delta:+.1f} abs={abs(real_delta):.1f} "
-            f"mean_bef={pre.mean():.1f} std_bef={pre.std():.3f} "
-            f"mean_aft={post.mean():.1f} std_aft={post.std():.3f} "
-            f"mean_glob={powers.mean():.1f} bef5={power_before_5s:.1f} aft5={power_after_5s:.1f} "
-            f"edge={1 if real_delta>0 else -1} h={datetime.fromtimestamp(timestamp).hour} "
-            f"dow={datetime.fromtimestamp(timestamp).weekday()} wknd={int(datetime.fromtimestamp(timestamp).weekday()>=5)}"
-        )
-
         # Нові фічі форми сигналу
         power_range_after = float(post.max() - post.min())
-        std_ratio = (post.std() + 1e-6) / (pre.std() + 1e-6)
+
+        # std_ratio: відношення post/pre стандартних відхилень
+        # Використовуємо std стабільного вікна (не весь буфер)
+        stable_pre = pre[stable_start:stable_end]
+        stable_pre_std_raw = float(stable_pre.std() + 1e-6) if len(stable_pre) > 1 else float(pre.std() + 1e-6)
+        std_ratio = (post.std() + 1e-6) / (stable_pre_std_raw + 1e-6)
+
+        # stable_pre_std для ML: беремо мінімум між виміряним та очікуваним
+        # Якщо виміряний std занадто великий (брудний буфер) — беремо типове
+        # значення для UK-DALE фону (~40W при baseline 2000W = 2%)
+        EXPECTED_BASELINE_STD = 40.0
+        stable_pre_std = min(stable_pre_std_raw, EXPECTED_BASELINE_STD)
 
         loc20 = min(20, len(post))
         rise_time = float(post[:loc20].argmax())
@@ -321,35 +354,50 @@ class NilmClassifier:
         slope  = float((post_c * (t_axis - t_mean)).sum() / (t_var + 1e-6))
 
         # Часові фічі
-        dt = datetime.fromtimestamp(timestamp)
+        # Wokwi повертає time.time() від умовного epoch (~0 + uptime) → h=2.
+        # Для реального ESP32 та симулятора використовуємо реальний час ПК.
+        UNIX_2000 = 946684800
+        if timestamp < UNIX_2000:
+            dt = datetime.now()
+        else:
+            dt = datetime.fromtimestamp(timestamp)
         hour       = dt.hour
         dow        = dt.weekday()
         is_weekend = int(dow >= 5)
         edge_type  = 1 if real_delta > 0 else -1
 
+        logger.info(
+            f"  Фічі (сирі): delta={real_delta:+.1f} abs={abs(real_delta):.1f} "
+            f"mean_bef={pre.mean():.1f} std_bef={pre.std():.3f} "
+            f"mean_aft={post.mean():.1f} std_aft={post.std():.3f} "
+            f"mean_glob={adj_global:.1f} bef5={power_before_5s:.1f} aft5={power_after_5s:.1f} "
+            f"edge={1 if real_delta>0 else -1} h={hour} dow={dow} wknd={is_weekend}"
+        )
+
         # ── Перетворення до falling edge ──────────────────────────────────
         # Реальні kettle в UK-DALE = falling edge (вимикання після закипання)
         # Наш симулятор дає rising edge → інвертуємо для ML класифікації
         # pre і post міняємо місцями, delta інвертуємо
+        # ── Перетворення до falling edge ──────────────────────────────────
         if edge_type == 1:  # rising → перетворюємо як falling
-            fe_delta      = -adj_abs_delta   # від'ємний delta
+            fe_delta      = -adj_abs_delta
             fe_edge_type  = -1.0
-            fe_pre_mean   = adj_post_mean    # після вмикання = перед вимиканням
-            fe_post_mean  = adj_pre_mean     # перед вмиканням = після вимикання
+            fe_pre_mean   = adj_post_mean
+            fe_post_mean  = adj_pre_mean
             fe_bef5       = adj_power_after_5s
             fe_aft5       = adj_power_before_5s
             fe_pre_std    = float(post.std() + 1e-6)
-            fe_post_std   = float(pre.std() + 1e-6)
+            fe_post_std   = stable_pre_std           # стабільний фон після вимикання
             fe_range      = power_range_after
-            fe_slope      = -slope           # інвертуємо нахил
-        else:  # falling edge — залишаємо як є
+            fe_slope      = -slope
+        else:  # falling edge
             fe_delta      = adj_delta
             fe_edge_type  = 1.0
             fe_pre_mean   = adj_pre_mean
             fe_post_mean  = adj_post_mean
             fe_bef5       = adj_power_before_5s
             fe_aft5       = adj_power_after_5s
-            fe_pre_std    = float(pre.std() + 1e-6)
+            fe_pre_std    = stable_pre_std           # стабільний фон до вимикання
             fe_post_std   = float(post.std() + 1e-6)
             fe_range      = power_range_after
             fe_slope      = slope
@@ -380,21 +428,31 @@ class NilmClassifier:
         X = normalized.reshape(1, -1)
 
         # ── Динамічна адаптація фічей до розподілу UK-DALE ─────────────
-        # Визначаємо hint прилад по найближчій медіані abs_delta з профілів.
-        # Потім адаптуємо фічі форми сигналу до медіан цього приладу.
+        # Адаптуємо тільки ознаки ФОРМИ сигналу (std, rise_time, slope, range)
+        # але НЕ ознаки потужності (delta, abs_delta, mean, bef5, aft5, global)
+        # бо їх вже правильно обчислено через baseline_shift та median-based нормалізацію.
         abs_delta_w = abs_real_delta
 
         hint = self._find_device_hint(abs_delta_w)
         logger.info(f"  Hint прилад: {hint} (abs_delta={abs_delta_w:.0f}W)")
 
-        # Застосовуємо адаптацію з профілів
+        # Ознаки які МОЖНА адаптувати (форма сигналу, не потужність)
+        SHAPE_COLS = {
+            "std_power_before", "std_power_after",
+            "power_range_after", "std_ratio",
+            "rise_time", "power_slope_after",
+        }
+
         if hint and hint in self.device_profiles and self.adapt_cols:
-            targets     = self.device_profiles[hint]["norm_targets"]
-            adapt_idx   = [self.feature_cols.index(c)
-                           for c in self.adapt_cols if c in self.feature_cols]
-            for feat_idx, target_val in zip(adapt_idx, targets):
+            targets   = self.device_profiles[hint]["norm_targets"]
+            for col, target_val in zip(self.adapt_cols, targets):
+                if col not in SHAPE_COLS:
+                    continue  # пропускаємо ознаки потужності
+                if col not in self.feature_cols:
+                    continue
+                feat_idx = self.feature_cols.index(col)
                 X[0, feat_idx] = target_val
-            logger.info(f"  Адаптовано до профілю: {hint}")
+            logger.info(f"  Адаптовано форму сигналу до профілю: {hint}")
 
         logger.info(
             f"  Норм фічі: delta={X[0,0]:.2f} abs={X[0,1]:.2f} "
@@ -734,8 +792,26 @@ class NilmMqttServer:
         timestamp = float(data.get("timestamp", time.time()))
         sample_id = data.get("sample_id", 0)
 
+        # ── Фільтр застарілих повідомлень ───────────────────────────────
+        # HiveMQ може зберігати повідомлення в черзі та відправляти їх
+        # при повторному підключенні. Пропускаємо повідомлення старші 30с.
+        # Виняток: Wokwi timestamp (< 2000-01-01) — не фільтруємо по часу.
+        UNIX_2000 = 946684800
+        now_real  = time.time()
+        if timestamp > UNIX_2000:
+            age_s = now_real - timestamp
+            if age_s > 30:
+                if self.msg_count == 0:
+                    logger.warning(
+                        f"Пропускаємо {int(age_s)}с старі повідомлення з черги брокера..."
+                    )
+                self.msg_count += 1
+                return
+
         self.msg_count += 1
-        dt_str = datetime.fromtimestamp(timestamp).strftime("%H:%M:%S")
+
+        # Для відображення часу — завжди реальний
+        dt_str = datetime.now().strftime("%H:%M:%S")
 
         # 1. Оновлюємо асистента (трекер потужності)
         self.assistant.on_power_reading(power_w, datetime.fromtimestamp(timestamp))

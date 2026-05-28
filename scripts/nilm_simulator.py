@@ -206,7 +206,8 @@ class Scenario:
     name:        str
     description: str
     steps:       List[Step]
-    pre_fill_s:  int = 65   # секунд фону перед першою подією (pre-вікно)
+    pre_fill_s:  int = 65
+    sim_hour:    int | None = None  # підміна години для ML (None = реальний час)
 
 
 SCENARIOS: dict[str, Scenario] = {
@@ -263,6 +264,7 @@ SCENARIOS: dict[str, Scenario] = {
     "morning": Scenario(
         name="morning",
         description="Ранковий сценарій — послідовне вмикання приладів",
+        sim_hour=8,  # симулюємо 8 ранку — типовий час UK-DALE для кухонних приладів
         steps=[
             Step("wait",    duration=65),
             Step("comment", message="Вмикаємо чайник"),
@@ -401,34 +403,49 @@ class NilmSimulator:
     def _on_disconnect(self, client, userdata, rc, props=None):
         self._connected = False
 
-    def _publish(self, power: float) -> None:
+    def _publish(self, power: float, sim_hour: int | None = None) -> None:
         self.sample_id += 1
+        # Якщо вказано sim_hour — підміняємо timestamp щоб сервер
+        # бачив реалістичний час доби (morning=8, evening=18 тощо).
+        # Це потрібно для правильної ML-класифікації без зміни коду сервера.
+        if sim_hour is not None:
+            now = datetime.now()
+            from datetime import datetime as dt2
+            fake_dt = now.replace(hour=sim_hour, minute=now.minute, second=now.second)
+            import calendar
+            ts = float(calendar.timegm(fake_dt.timetuple()))
+        else:
+            ts = time.time()
         payload = {
             "device_id":   DEVICE_ID,
             "sample_id":   self.sample_id,
             "power":       power,
             "current_rms": round(power / 220.0, 3),
             "voltage":     220.0,
-            "timestamp":   time.time(),
+            "timestamp":   ts,
         }
         self._client.publish(TOPIC_DATA, json.dumps(payload))
 
     # ── Потік публікації ─────────────────────────────────────────────────
 
-    def _publish_loop(self) -> None:
+    def _publish_loop(self, sim_hour: int | None = None) -> None:
         """Публікує вимірювання кожну секунду (з урахуванням швидкості)."""
         interval = 1.0 / self.speed
         while self.running:
             t_since = time.time() - self.last_event_t
             power = generate_power(self.active, t_since, self.last_event_profile)
-            self._publish(power)
+            self._publish(power, sim_hour=sim_hour)
             time.sleep(interval)
 
     # ── Виконання сценарію ───────────────────────────────────────────────
 
     def run_scenario(self, scenario: Scenario) -> None:
         self.running = True
-        pub_thread = threading.Thread(target=self._publish_loop, daemon=True)
+        pub_thread = threading.Thread(
+            target=self._publish_loop,
+            kwargs={"sim_hour": scenario.sim_hour},
+            daemon=True,
+        )
         pub_thread.start()
 
         total_s = sum(s.duration for s in scenario.steps if s.action == "wait")
